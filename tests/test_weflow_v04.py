@@ -16,7 +16,7 @@ from localmind.ocr import OcrService
 from localmind.reranker import RerankerService
 from localmind.searcher import SearchService
 from localmind.vector_index import LocalVectorIndex
-from localmind.weflow import SyncCancelled, WeFlowClient, WeFlowError, _xml_attachment, decode_messages, local_base_url, sync_session
+from localmind.weflow import SyncCancelled, WeFlowClient, WeFlowError, decode_messages, local_base_url, sync_session
 from weflow_mock import MockWeFlow, message
 
 
@@ -125,8 +125,11 @@ def test_attachment_xml_and_quote():
     assert decoded.sender == "张工" and decoded.reply_to == "old-id"
     assert decoded.attachments[0].md5 == "a" * 32
     assert decoded.attachments[0].size == 30
-    assert _xml_attachment('<!DOCTYPE msg [<!ENTITY x SYSTEM "file:///private">]><msg>&x;</msg>') == ([], None)
-    assert _xml_attachment(xml.replace("设计方案.txt", "设计&amp;方案.txt"))[0][0].name == "设计&方案.txt"
+    with pytest.raises(WeFlowError) as unsafe:
+        decode_messages([message("bad", "文件", rawContent='<!DOCTYPE msg [<!ENTITY x SYSTEM "file:///private">]><msg>&x;</msg>')])
+    assert unsafe.value.code == "xml_unsafe"
+    escaped = decode_messages([message("ok", "文件", rawContent=xml.replace("设计方案.txt", "设计&amp;方案.txt"))])
+    assert escaped[0].attachments[0].name == "设计&方案.txt"
     quoted = decode_messages([message("q", "确认", quote={"accountName": "李工", "content": "历史预算的解释"})])[0]
     assert "引用快照" in quoted.body and "历史预算" in quoted.body
 

@@ -134,31 +134,34 @@ class DocumentParser:
             raise ParseError("PyMuPDF is not installed") from exc
 
         chunks: list[TextChunk] = []
+        needs_ocr = []
         with pymupdf.open(path) as doc:
             for index, page in enumerate(doc, start=1):
                 text = page.get_text("text").strip()
                 if text:
                     chunks.extend(chunk_text_block(text, source_type="pdf", page_no=index))
-
-        total_text_len = sum(len(chunk.chunk_text) for chunk in chunks)
-        if total_text_len >= 30:
-            return chunks, "parsed", "not_required"
-
-        ocr_results = self.ocr_service.ocr_pdf_pages(path, max_pages=self.pdf_ocr_page_limit)
-        ocr_chunks: list[TextChunk] = []
-        ocr_status = "done"
-        for result in ocr_results:
-            if result.status not in {"done", "empty"}:
-                ocr_status = result.status
-            ocr_chunks.extend(
-                chunk_text_block(
-                    result.text,
-                    source_type="ocr_pdf",
-                    page_no=result.page_no,
-                    ocr_confidence=result.confidence,
-                )
-            )
-        return ocr_chunks or chunks, "parsed" if ocr_chunks else "empty", ocr_status
+                # A page number or short caption is not a text layer for the scanned page.
+                if len(text) < 30 and (page.get_image_info() or (not text and page.get_drawings())):
+                    needs_ocr.append(index)
+        status = "not_required"
+        if needs_ocr and not self.ocr_service.enabled:
+            status = "disabled"
+        elif needs_ocr:
+            selected = needs_ocr[:self.pdf_ocr_page_limit]
+            results = self.ocr_service.ocr_pdf_pages(path, page_numbers=selected, max_pages=self.pdf_ocr_page_limit)
+            for result in results:
+                if result.status == "done" and result.text:
+                    chunks.extend(chunk_text_block(result.text, source_type="ocr_pdf", page_no=result.page_no,
+                                                   ocr_confidence=result.confidence))
+            failure = next((r.status for r in results if r.status not in {"done", "empty"}), None)
+            if failure:
+                status = "partial" if chunks else failure
+            elif len(selected) < len(needs_ocr):
+                status = "page_limit"
+            else:
+                status = "done" if any(r.text for r in results) else "empty"
+            chunks.sort(key=lambda chunk: chunk.page_no)
+        return chunks, "parsed" if chunks else "empty", status
 
     def _parse_image(self, path: Path) -> tuple[list[TextChunk], str, str]:
         result = self.ocr_service.ocr_image(path)

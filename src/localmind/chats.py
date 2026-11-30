@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
+from itertools import batched
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
 CHAT_PREFIX = "localmind-chat://"
 MAX_MESSAGES = 20000
 MAX_IMPORT_BYTES = 20 * 1024 * 1024
+OFFLINE_MAX_MESSAGES = 100_000
+OFFLINE_MAX_BYTES = 128 * 1024 * 1024
 LOCAL_TZ = timezone(timedelta(hours=8))
 
 
@@ -62,6 +65,24 @@ def init_chat_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_chat_unit_message ON chat_units(message_id);
         CREATE INDEX IF NOT EXISTS idx_files_name_chat ON files(name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_files_hash_chat ON files(file_hash);
+        CREATE TABLE IF NOT EXISTS offline_import_state (
+            source_id INTEGER PRIMARY KEY REFERENCES chat_sources(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL, units INTEGER NOT NULL, scope_key TEXT
+        );
+        CREATE TABLE IF NOT EXISTS chat_body_owners (
+            source_id INTEGER NOT NULL REFERENCES chat_sources(id) ON DELETE CASCADE,
+            file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+            PRIMARY KEY(source_id,file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_body_file ON chat_body_owners(file_id);
+        CREATE TRIGGER IF NOT EXISTS chat_body_insert AFTER INSERT ON chat_attachments
+        WHEN NEW.file_id IS NOT NULL BEGIN
+            INSERT OR IGNORE INTO chat_body_owners SELECT source_id,NEW.file_id FROM chat_messages WHERE id=NEW.message_id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS chat_body_link AFTER UPDATE OF file_id ON chat_attachments
+        WHEN NEW.file_id IS NOT NULL AND NEW.file_id IS NOT OLD.file_id BEGIN
+            INSERT OR IGNORE INTO chat_body_owners SELECT source_id,NEW.file_id FROM chat_messages WHERE id=NEW.message_id;
+        END;
         CREATE TABLE IF NOT EXISTS chat_file_digests (
             file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
             sha256 TEXT NOT NULL, md5 TEXT NOT NULL
@@ -76,6 +97,7 @@ def init_chat_schema(conn: sqlite3.Connection) -> None:
             attachment_id INTEGER PRIMARY KEY REFERENCES chat_attachments(id) ON DELETE CASCADE,
             signature TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, origin TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_chat_location_path ON chat_attachment_locations(path);
         CREATE TABLE IF NOT EXISTS chat_api_messages (
             message_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
             base_url TEXT NOT NULL, account_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
@@ -88,6 +110,15 @@ def init_chat_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_chat_coverage_source ON chat_coverage(source_id,id DESC);
     """)
+    if "scope_key" not in {r[1] for r in conn.execute("PRAGMA table_info(offline_import_state)")}:
+        conn.execute("ALTER TABLE offline_import_state ADD COLUMN scope_key TEXT")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS chat_unlink_changed_export AFTER UPDATE OF file_hash ON files
+        WHEN OLD.file_hash IS NOT NEW.file_hash BEGIN
+        UPDATE chat_attachments SET file_id=NULL,linked_hash=NULL,link_state='missing'
+        WHERE file_id=NEW.id AND linked_hash IS NOT NEW.file_hash AND EXISTS (
+            SELECT 1 FROM chat_messages m JOIN chat_sources s ON s.id=m.source_id
+            WHERE m.id=chat_attachments.message_id AND s.kind='wuuud_export');
+        END""")
     columns = {r[1] for r in conn.execute("PRAGMA table_info(chat_attachments)")}
     if "md5" not in columns:
         conn.execute("ALTER TABLE chat_attachments ADD COLUMN md5 TEXT NOT NULL DEFAULT ''")
@@ -250,6 +281,8 @@ def parse_export(path: str | Path) -> tuple[dict, list[ChatMessage]]:
         meta = header.get("meta", {})
     elif path.suffix.lower() == ".json":
         data = json.loads(text)
+        if isinstance(data, dict) and "schemaVersion" in data and "conversation" in data and "account" in data:
+            raise ValueError("这是 Wuuud 消息文件。请使用“导入 Wuuud 目录”并选择完整增量目录，以保留附件和会话身份")
         if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
             raise ValueError("JSON 应包含 messages 数组；支持 LocalMind 和 ChatLab 交换格式")
         meta, raw = data.get("meta", {}), data["messages"]
@@ -310,9 +343,10 @@ class ChatStore:
             LEFT JOIN chat_messages m ON m.source_id=s.id GROUP BY s.id ORDER BY s.updated_at DESC
         """)]
 
-    def attachments(self, source_id: int | None = None, *, attachment_id: int | None = None) -> list[dict]:
+    def attachments(self, source_id: int | None = None, *, attachment_id: int | None = None, media_filter=None,
+                    name="", limit=500, offset=0) -> list[dict]:
         sql = """SELECT a.*,a.id AS attachment_id,a.name AS attachment_name,
-            s.platform,s.account,s.source_key,s.conversation,m.external_id,m.sender,m.sent_at,
+            s.platform,s.account,s.source_key,s.conversation,s.kind AS source_kind,m.external_id,m.sender,m.sent_at,
             COALESCE(f.path,l.path) AS local_path,f.parse_status,f.ocr_status,f.error AS content_error,
             (SELECT COUNT(*) FROM chunks c WHERE c.file_id=f.id) AS content_chunks,
             (SELECT COUNT(*) FROM chunks c JOIN vectors v ON v.chunk_id=c.id
@@ -327,9 +361,17 @@ class ChatStore:
         if attachment_id is not None:
             conditions.append("a.id=?")
             params.append(attachment_id)
+        if name:
+            conditions.append("instr(lower(a.name),lower(?)) > 0")
+            params.append(name)
+        if media_filter in {"documents", "images"}:
+            from .config import SUPPORTED_EXTENSIONS, IMAGE_EXTENSIONS
+            extensions = sorted(IMAGE_EXTENSIONS if media_filter == "images" else SUPPORTED_EXTENSIONS - IMAGE_EXTENSIONS)
+            conditions.append("(" + " OR ".join("lower(a.name) LIKE ?" for _ in extensions) + ")")
+            params.extend("%" + ext for ext in extensions)
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
-        return [dict(row) for row in self.db.conn.execute(sql + " ORDER BY a.id DESC LIMIT 500", params)]
+        return [dict(row) for row in self.db.conn.execute(sql + " ORDER BY a.id DESC LIMIT ? OFFSET ?", [*params, limit, offset])]
 
     @staticmethod
     def _source_conditions(query):
@@ -449,13 +491,15 @@ class ChatStore:
         if attachment_ids is not None and not attachment_ids:
             return 0
         updated = 0
-        with self.db.conn:
-            sql = """SELECT a.*,l.path AS resolved_path,l.signature AS resolved_signature,l.sha256 AS resolved_sha
-                FROM chat_attachments a LEFT JOIN chat_attachment_locations l ON l.attachment_id=a.id
+        with self.db.index_transaction():
+            sql = """SELECT a.*,s.kind AS source_kind,l.origin AS location_origin,
+                l.path AS resolved_path,l.signature AS resolved_signature,l.sha256 AS resolved_sha
+                FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id JOIN chat_sources s ON s.id=m.source_id
+                LEFT JOIN chat_attachment_locations l ON l.attachment_id=a.id
                 WHERE a.file_id IS NULL"""
             params = []
             if source_id is not None:
-                sql += " AND a.message_id IN (SELECT id FROM chat_messages WHERE source_id=?)"
+                sql += " AND m.source_id=?"
                 params.append(source_id)
             if attachment_ids is not None:
                 sql += f" AND a.id IN ({','.join('?' for _ in attachment_ids)})"
@@ -464,10 +508,18 @@ class ChatStore:
             for row in rows:
                 att = Attachment(row["name"], row["path_hint"], row["sha256"], row["size"], row["kind"], row["md5"])
                 signature = digest(json.dumps([row[k] for k in ("message_id", "name", "size", "md5", "sha256", "origin")]))
-                if row["resolved_path"] and row["resolved_signature"] == signature:
-                    att = Attachment(row["name"], row["resolved_path"], row["resolved_sha"])
-                file_id, state = self._candidates(att)
-                target = self.db.get_file(file_id) if file_id is not None else None
+                confirmed = row["resolved_path"] and row["resolved_signature"] == signature
+                if row["source_kind"] == "wuuud_export":
+                    target = self.db.get_file_by_path(row["resolved_path"]) if confirmed else None
+                    if target is not None and target["file_hash"] != row["resolved_sha"]:
+                        target = None
+                    file_id = target["id"] if target else None
+                    state = ("manual" if row["location_origin"] == "manual" else "path") if target else "missing"
+                else:
+                    if confirmed:
+                        att = Attachment(row["name"], row["resolved_path"], row["resolved_sha"])
+                    file_id, state = self._candidates(att)
+                    target = self.db.get_file(file_id) if file_id is not None else None
                 if state != row["link_state"] or file_id is not None:
                     self.db.conn.execute("UPDATE chat_attachments SET file_id=?, link_state=?, linked_hash=? WHERE id=?", (file_id, state, target["file_hash"] if target else None, row["id"]))
                     updated += 1
@@ -483,66 +535,42 @@ class ChatStore:
                 raise ValueError("附件记录不存在")
 
     def remove_source(self, source_id: int) -> None:
-        with self.db.conn:
-            self.db.conn.execute("DELETE FROM settings WHERE key LIKE 'weflow_batch:%'")
-            source = self.db.conn.execute("SELECT source_key FROM chat_sources WHERE id=?", (source_id,)).fetchone()
-            if source:
-                self.db.conn.execute("DELETE FROM settings WHERE key=?", ("weflow_checkpoint:" + digest(source[0]),))
-                self.db.conn.execute("DELETE FROM chat_sync_issues WHERE source_key=?", (source[0],))
-            owners = self.db.conn.execute("SELECT DISTINCT u.owner_file_id FROM chat_units u JOIN chat_messages m ON m.id=u.message_id WHERE m.source_id=?", (source_id,)).fetchall()
-            for owner in owners:
-                file_id = int(owner[0])
-                self.db._delete_file_index_no_commit(file_id)
-                self.db.conn.execute("DELETE FROM files WHERE id=?", (file_id,))
-            self.db.conn.execute("DELETE FROM chat_sources WHERE id=?", (source_id,))
+        conn = self.db.conn
+        with self.db.index_transaction():
+            source = conn.execute("""SELECT s.*,i.scope_key FROM chat_sources s LEFT JOIN offline_import_state i
+                ON i.source_id=s.id WHERE s.id=?""", (source_id,)).fetchone()
+            if not source:
+                return
+            if source["kind"] == "wuuud_export":
+                from .offline_import import forget_export_source
+                forget_export_source(self.db, source["account"], source["scope_key"])
+            elif source["kind"] == "weflow_api":
+                from .weflow_batch import invalidate_source_batch
+                invalidate_source_batch(conn, source)
+                conn.execute("DELETE FROM settings WHERE key=?", ("weflow_checkpoint:" + digest(source["source_key"]),))
+                conn.execute("DELETE FROM chat_sync_issues WHERE source_key=?", (source["source_key"],))
+            files = [r[0] for r in conn.execute("""SELECT DISTINCT u.owner_file_id FROM chat_units u
+                JOIN chat_messages m ON m.id=u.message_id WHERE m.source_id=?""", (source_id,))]
+            roots = [Path(p).absolute() for p in self.db.list_watched_folders(enabled_only=False)]
+            # Another source may have verified the same copy without requesting a body index yet.
+            unlinked = conn.execute("""SELECT a.id FROM chat_body_owners o JOIN files f ON f.id=o.file_id
+                JOIN chat_attachment_locations l ON l.path=f.path AND l.sha256=f.file_hash
+                JOIN chat_attachments a ON a.id=l.attachment_id JOIN chat_messages m ON m.id=a.message_id
+                JOIN chat_sources s ON s.id=m.source_id WHERE o.source_id=? AND m.source_id!=o.source_id
+                AND f.scan_status='attachment' AND s.kind='wuuud_export' AND a.file_id IS NULL""", (source_id,)).fetchall()
+            for batch in batched((r[0] for r in unlinked), 400):
+                self.resolve_links(attachment_ids=list(batch))
+            bodies = conn.execute("""SELECT f.id,f.path FROM chat_body_owners o JOIN files f ON f.id=o.file_id
+                WHERE o.source_id=? AND f.scan_status='attachment' AND NOT EXISTS (
+                    SELECT 1 FROM chat_body_owners other WHERE other.file_id=f.id AND other.source_id!=o.source_id)""", (source_id,))
+            files.extend(fid for fid, path in bodies if not any(Path(path).absolute().is_relative_to(root) for root in roots))
+            for fid in files:
+                self.db._delete_file_index_no_commit(fid)
+                conn.execute("DELETE FROM files WHERE id=?", (fid,))
+            conn.execute("DELETE FROM chat_sources WHERE id=?", (source_id,))
 
-    def ingest(self, *, platform: str, account: str, conversation: str, source_key: str,
-               messages: list[ChatMessage], kind: str = "import", embedding_service: EmbeddingService | None = None,
-               should_cancel=lambda: False, refresh_existing: bool = False) -> dict:
-        if platform != "wechat" or not account.strip() or not conversation.strip():
-            raise ValueError("请填写平台、账号标签和会话名称，避免不同账号或聊天串联")
-        if (not messages and not refresh_existing) or len(messages) > MAX_MESSAGES:
-            raise ValueError("消息数应为 1 至 20000")
-        old_source = self.db.conn.execute("SELECT * FROM chat_sources WHERE source_key=?", (source_key,)).fetchone()
-        if refresh_existing and old_source is None:
-            raise ValueError("本地会话索引已移除，请刷新列表")
-        if old_source and ((old_source["platform"], old_source["account"]) != (platform, account) or (kind != "weflow_api" and old_source["conversation"] != conversation)):
-            raise ValueError("数据源身份发生变化，请使用新的数据源")
-        merged: dict[str, ChatMessage] = {}
-        msg_ids = {}
-        att_ids = {}
-        if old_source:
-            old_attachments: dict[int, list[Attachment]] = {}
-            for a in self.db.conn.execute("SELECT a.* FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE m.source_id=? ORDER BY a.ordinal", (old_source["id"],)):
-                old_attachments.setdefault(a["message_id"], []).append(Attachment(a["name"], a["path_hint"], a["sha256"], a["size"], a["kind"], a["md5"], a["context"], a["origin"]))
-            for row in self.db.conn.execute("SELECT * FROM chat_messages WHERE source_id=? ORDER BY id", (old_source["id"],)):
-                atts = old_attachments.get(row["id"], [])
-                msg_ids[row["external_id"]] = row["id"]
-                merged[row["external_id"]] = ChatMessage(row["external_id"], row["body"], row["sender"], row["sent_at"], atts, row["reply_to"], bool(row["forwarded"]),
-                    row["sender_id"], bool(row["from_me"]) if row["from_me"] is not None else None,
-                    row["message_type"], row["display_body"], row["quote_body"], row["quote_sender"], forward_items(row["forward_json"]))
-            for a in self.db.conn.execute("SELECT a.id,a.ordinal,m.external_id FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE m.source_id=?", (old_source["id"],)):
-                att_ids[(a["external_id"], a["ordinal"])] = a["id"]
-        changed_messages = set()
-        for msg in messages:
-            msg.validate()
-            if merged.get(msg.external_id) != msg:
-                changed_messages.add(msg.external_id)
-                merged[msg.external_id] = msg
-        if len(merged) > MAX_MESSAGES:
-            raise ValueError("单个数据源累计上限 20000 条；请移除该会话索引后选择更短范围，或使用分段离线导入")
-        if sum(m.text_bytes() for m in merged.values()) > MAX_IMPORT_BYTES:
-            raise ValueError("单会话消息正文超过 20 MB，请缩小同步范围")
-        ordered = sorted(merged.values(), key=lambda m: (m.sent_at or "9999", m.external_id))
-        existing_units = {r["unit_key"]: dict(r) for r in self.db.conn.execute("SELECT u.unit_key, u.fingerprint, v.model_name FROM chat_units u JOIN chat_messages m ON m.id=u.message_id LEFT JOIN vectors v ON v.chunk_id=u.chunk_id WHERE m.source_id=?", (old_source["id"] if old_source else -1,))}
-        if should_cancel():
-            raise RuntimeError("同步已取消，未修改索引")
-        model_name = embedding_service.active_model_name if embedding_service else None
-        indexed_model = self.db.get_setting("embedding_model")
-        if embedding_service and indexed_model and indexed_model != model_name and self.db.vector_models():
-            raise ValueError("聊天与文件的向量模型不一致；请恢复相同模型后重试")
-        pending = []
-        valid_keys = set()
+    @staticmethod
+    def _changed_units(platform, conversation, source_key, merged, ordered, existing_units, model_name, valid_keys, should_cancel):
         replies: dict[str, list[ChatMessage]] = {}
         for msg in ordered:
             if msg.reply_to:
@@ -598,28 +626,79 @@ class ChatStore:
                     fp = digest(passage)
                     old = existing_units.get(key)
                     if not old or old["fingerprint"] != fp or (model_name and old["model_name"] != model_name):
-                        pending.append((msg, ordinal, att, name, passage, key, fp))
-        vectors = None
-        if pending and embedding_service:
-            batches = []
-            for offset in range(0, len(pending), 128):
-                if should_cancel():
-                    raise RuntimeError("同步已取消，未修改索引")
-                batches.append(embedding_service.encode_documents([unit[4] for unit in pending[offset:offset + 128]]))
-            vectors = np.vstack(batches)
-            if vectors.shape[0] != len(pending) or not np.isfinite(vectors).all():
+                        yield (msg, ordinal, att, name, passage, key, fp)
+
+    @staticmethod
+    def _vector_batches(units, embedding_service, should_cancel):
+        for batch in batched(units, 128):
+            if should_cancel():
+                raise RuntimeError("同步已取消，未修改索引")
+            vectors = None if embedding_service is None else np.asarray(embedding_service.encode_documents([row[4] for row in batch]))
+            if vectors is not None and (vectors.ndim != 2 or vectors.shape[0] != len(batch) or not np.isfinite(vectors).all()):
                 raise ValueError("聊天向量生成失败；未修改已有聊天索引")
+            for i, row in enumerate(batch):
+                yield row, None if vectors is None else vectors[i]
+
+    def ingest(self, *, platform: str, account: str, conversation: str, source_key: str,
+               messages: list[ChatMessage], kind: str = "import", embedding_service: EmbeddingService | None = None,
+               should_cancel=lambda: False, refresh_existing: bool = False) -> dict:
+        if platform != "wechat" or not account.strip() or not conversation.strip():
+            raise ValueError("请填写平台、账号标签和会话名称，避免不同账号或聊天串联")
+        offline = kind == "wuuud_export"
+        limit = OFFLINE_MAX_MESSAGES if offline else MAX_MESSAGES
+        if (not messages and not refresh_existing) or len(messages) > limit:
+            raise ValueError(f"消息数应为 1 至 {limit}")
+        old_source = self.db.conn.execute("SELECT * FROM chat_sources WHERE source_key=?", (source_key,)).fetchone()
+        if refresh_existing and old_source is None:
+            raise ValueError("本地会话索引已移除，请刷新列表")
+        if old_source and ((old_source["platform"], old_source["account"]) != (platform, account) or (kind not in {"weflow_api", "wuuud_export"} and old_source["conversation"] != conversation)):
+            raise ValueError("数据源身份发生变化，请使用新的数据源")
+        merged: dict[str, ChatMessage] = {}
+        msg_ids = {}
+        att_ids = {}
+        if old_source:
+            old_attachments: dict[int, list[Attachment]] = {}
+            for a in self.db.conn.execute("SELECT a.* FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE m.source_id=? ORDER BY a.ordinal", (old_source["id"],)):
+                old_attachments.setdefault(a["message_id"], []).append(Attachment(a["name"], a["path_hint"], a["sha256"], a["size"], a["kind"], a["md5"], a["context"], a["origin"]))
+            for row in self.db.conn.execute("SELECT * FROM chat_messages WHERE source_id=? ORDER BY id", (old_source["id"],)):
+                atts = old_attachments.get(row["id"], [])
+                msg_ids[row["external_id"]] = row["id"]
+                merged[row["external_id"]] = ChatMessage(row["external_id"], row["body"], row["sender"], row["sent_at"], atts, row["reply_to"], bool(row["forwarded"]),
+                    row["sender_id"], bool(row["from_me"]) if row["from_me"] is not None else None,
+                    row["message_type"], row["display_body"], row["quote_body"], row["quote_sender"], forward_items(row["forward_json"]))
+            for a in self.db.conn.execute("SELECT a.id,a.ordinal,m.external_id FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE m.source_id=?", (old_source["id"],)):
+                att_ids[(a["external_id"], a["ordinal"])] = a["id"]
+        changed_messages = set()
+        for msg in messages:
+            msg.validate()
+            if merged.get(msg.external_id) != msg:
+                changed_messages.add(msg.external_id)
+                merged[msg.external_id] = msg
+        if offline and (len(merged) > limit or sum(m.text_bytes() for m in merged.values()) > OFFLINE_MAX_BYTES):
+            raise ValueError("离线单会话累计上限为 10 万条 / 128 MiB 正文")
+        if not offline and len(merged) > MAX_MESSAGES:
+            raise ValueError("单个数据源累计上限 20000 条；请移除该会话索引后选择更短范围，或使用分段离线导入")
+        if not offline and sum(m.text_bytes() for m in merged.values()) > MAX_IMPORT_BYTES:
+            raise ValueError("单会话消息正文超过 20 MB，请缩小同步范围")
+        ordered = sorted(merged.values(), key=lambda m: (m.sent_at or "9999", m.external_id))
+        existing_units = {r["unit_key"]: dict(r) for r in self.db.conn.execute("SELECT u.unit_key, u.fingerprint, v.model_name FROM chat_units u JOIN chat_messages m ON m.id=u.message_id LEFT JOIN vectors v ON v.chunk_id=u.chunk_id WHERE m.source_id=?", (old_source["id"] if old_source else -1,))}
         if should_cancel():
             raise RuntimeError("同步已取消，未修改索引")
-        if old_source and not changed_messages and not pending and len(valid_keys) == len(existing_units) and old_source["conversation"] == conversation:
-            self.resolve_links(int(old_source["id"]))
-            return {"source_id": old_source["id"], "received": len(messages), "total": len(merged), "updated_units": 0, "reused_units": len(valid_keys)}
+        model_name = embedding_service.active_model_name if embedding_service else None
+        indexed_model = self.db.get_setting("embedding_model")
+        if embedding_service and indexed_model and indexed_model != model_name and self.db.vector_models():
+            raise ValueError("聊天与文件的向量模型不一致；请恢复相同模型后重试")
+        valid_keys = set()
+        pending = self._changed_units(platform, conversation, source_key, merged, ordered, existing_units, model_name, valid_keys, should_cancel)
+        updated = 0
         now = utc_now_iso()
-        with self.db.conn:
+        with self.db.index_transaction():
             self.db.conn.execute("""INSERT INTO chat_sources(source_key, platform, account, conversation, kind, updated_at)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(source_key) DO UPDATE SET updated_at=excluded.updated_at,conversation=excluded.conversation""", (source_key, platform, account, conversation, kind, now))
+                VALUES(?,?,?,?,?,?) ON CONFLICT(source_key) DO NOTHING""", (source_key, platform, account, conversation, kind, now))
             source_id = int(self.db.conn.execute("SELECT id FROM chat_sources WHERE source_key=?", (source_key,)).fetchone()[0])
             for msg in (msg for key, msg in merged.items() if key in changed_messages):
+                if should_cancel():
+                    raise RuntimeError("同步已取消，未修改索引")
                 self.db.conn.execute("""INSERT INTO chat_messages(source_id,external_id,sender,sent_at,body,observed_at,reply_to,forwarded,
                     sender_id,from_me,message_type,display_body,quote_body,quote_sender,sent_epoch,forward_json)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,localmind_epoch(?),?) ON CONFLICT(source_id,external_id) DO UPDATE SET
@@ -634,19 +713,18 @@ class ChatStore:
                 for ordinal, att in enumerate(msg.attachments):
                     old_att = self.db.conn.execute("SELECT * FROM chat_attachments WHERE message_id=? AND ordinal=?", (mid, ordinal)).fetchone()
                     same = old_att and (old_att["name"], old_att["path_hint"], old_att["sha256"], old_att["size"], old_att["kind"], old_att["md5"], old_att["origin"]) == (att.name, att.path, att.sha256, att.size, att.kind, att.md5, att.origin)
-                    fid, state = (old_att["file_id"], old_att["link_state"]) if same else self._candidates(att)
+                    if same:
+                        fid, state = old_att["file_id"], old_att["link_state"]
+                    else:
+                        fid, state = (None, "missing") if offline else self._candidates(att)
                     file_row = self.db.get_file(fid) if fid else None
                     self.db.conn.execute("""INSERT INTO chat_attachments(message_id,ordinal,name,path_hint,sha256,size,kind,file_id,link_state,linked_hash,md5,context,origin)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(message_id,ordinal) DO UPDATE SET
                         name=excluded.name,path_hint=excluded.path_hint,sha256=excluded.sha256,size=excluded.size,kind=excluded.kind,
                         file_id=excluded.file_id,link_state=excluded.link_state,linked_hash=excluded.linked_hash,md5=excluded.md5,context=excluded.context,origin=excluded.origin""", (mid, ordinal, att.name, att.path, att.sha256, att.size, att.kind, fid, state, old_att["linked_hash"] if same else file_row["file_hash"] if file_row else None, att.md5, att.context, att.origin))
                     att_ids[(msg.external_id, ordinal)] = int(self.db.conn.execute("SELECT id FROM chat_attachments WHERE message_id=? AND ordinal=?", (mid, ordinal)).fetchone()[0])
-            owners = self.db.conn.execute("SELECT u.unit_key, u.owner_file_id FROM chat_units u JOIN chat_messages m ON m.id=u.message_id WHERE m.source_id=?", (source_id,)).fetchall()
-            for owner in owners:
-                if owner["unit_key"] not in valid_keys:
-                    self.db._delete_file_index_no_commit(owner["owner_file_id"])
-                    self.db.conn.execute("DELETE FROM files WHERE id=?", (owner["owner_file_id"],))
-            for index, (msg, ordinal, att, name, body, key, fp) in enumerate(pending):
+            for (msg, ordinal, att, name, body, key, fp), vector in self._vector_batches(pending, embedding_service, should_cancel):
+                updated += 1
                 path = CHAT_PREFIX + key
                 old = self.db.get_file_by_path(path)
                 if old:
@@ -661,15 +739,26 @@ class ChatStore:
                 cid = int(cur.lastrowid)
                 self.db.conn.execute("INSERT INTO chunk_fts(rowid,file_name,file_path,chunk_text,source_type) VALUES(?,?,?,?,'chat')", (cid, name, conversation, body))
                 self.db.conn.execute("INSERT INTO chat_units(chunk_id,owner_file_id,message_id,attachment_id,unit_key,fingerprint) VALUES(?,?,?,?,?,?)", (cid, fid, msg_ids[msg.external_id], att_ids.get((msg.external_id, ordinal)) if att else None, key, fp))
-                if vectors is not None:
-                    vector = np.asarray(vectors[index], dtype="float32")
+                if vector is not None:
+                    vector = np.asarray(vector, dtype="float32")
                     self.db.conn.execute("INSERT INTO vectors(chunk_id,vector_id,model_name,vector_dim,embedding) VALUES(?,?,?,?,?)", (cid, cid, model_name, len(vector), vector.tobytes()))
+            if should_cancel():
+                raise RuntimeError("同步已取消，未修改索引")
+            if updated or changed_messages or existing_units.keys() != valid_keys or (old_source and old_source["conversation"] != conversation):
+                self.db.conn.execute("UPDATE chat_sources SET updated_at=?,conversation=? WHERE id=?", (now, conversation, source_id))
+            if existing_units.keys() - valid_keys:
+                owners = self.db.conn.execute("SELECT u.unit_key, u.owner_file_id FROM chat_units u JOIN chat_messages m ON m.id=u.message_id WHERE m.source_id=?", (source_id,)).fetchall()
+                for owner in owners:
+                    if owner["unit_key"] not in valid_keys:
+                        self.db._delete_file_index_no_commit(owner["owner_file_id"])
+                        self.db.conn.execute("DELETE FROM files WHERE id=?", (owner["owner_file_id"],))
             for msg in (merged[key] for key in changed_messages):
                 self.db.conn.execute("DELETE FROM chat_attachments WHERE message_id=? AND ordinal>=?", (msg_ids[msg.external_id], len(msg.attachments)))
             if model_name and not indexed_model:
                 self.db.conn.execute("INSERT INTO settings(key,value) VALUES('embedding_model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (model_name,))
-        self.resolve_links(source_id)
-        return {"source_id": source_id, "received": len(messages), "total": len(merged), "updated_units": len(pending), "reused_units": len(valid_keys) - len(pending)}
+        if not offline or refresh_existing:
+            self.resolve_links(source_id)
+        return {"source_id": source_id, "received": len(messages), "total": len(merged), "updated_units": updated, "reused_units": len(valid_keys) - updated}
 
     def enrich(self, rows: dict[int, sqlite3.Row], query=None) -> dict[int, dict]:
         if not rows:

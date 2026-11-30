@@ -3,7 +3,7 @@
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QPlainTextEdit,
+    QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QPlainTextEdit,
     QProgressBar, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabWidget,
     QVBoxLayout, QWidget,
 )
@@ -43,7 +43,7 @@ class DesktopViews(DesktopInteractions):
         self.nav_group = QButtonGroup(self)
         self.nav_buttons = []
         self.page_names = ["搜索", "微信资料", "本地文件", "索引与模型", "隐私与数据"]
-        self.page_contexts = ["全部已索引内容", "会话、附件与同步任务", "文件夹与增量更新", "运行状态与本地缓存", "本地数据管理"]
+        self.page_contexts = ["资料库", "导入与同步", "索引目录", "运行状态", "本地存储"]
         for index, (name, glyph) in enumerate(zip(self.page_names, ["search", "message-circle", "folder", "activity", "shield-check"])):
             if index == 3:
                 nav.addStretch(1)
@@ -113,7 +113,7 @@ class DesktopViews(DesktopInteractions):
         self.search_input = QLineEdit()
         self.search_input.setObjectName("searchInput")
         self.search_input.setFixedHeight(46)
-        self.search_input.setPlaceholderText("搜索文件、聊天，或描述你记得的内容")
+        self.search_input.setPlaceholderText("文件名、聊天线索，或你记得的一句话")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.addAction(icon("search", "#81938a"), QLineEdit.ActionPosition.LeadingPosition)
         self.search_input.returnPressed.connect(self.run_search)
@@ -414,7 +414,7 @@ class DesktopViews(DesktopInteractions):
         empty_actions = QHBoxLayout()
         empty_actions.addStretch(1)
         self.empty_folder_button = button("添加文件夹", "plus", self._open_folder_setup, primary=True)
-        self.empty_wechat_button = button("连接微信资料", "message-circle", self._open_wechat_setup)
+        self.empty_wechat_button = button("导入微信资料", "message-circle", self._open_wechat_setup)
         empty_actions.addWidget(self.empty_folder_button)
         empty_actions.addWidget(self.empty_wechat_button)
         empty_actions.addStretch(1)
@@ -442,7 +442,7 @@ class DesktopViews(DesktopInteractions):
     def _build_folder_tab(self):
         tab, layout = page_layout()
         heading = QHBoxLayout()
-        heading.addWidget(label("索引文件夹", "sectionTitle"), 1)
+        heading.addWidget(label("我的文件夹", "sectionTitle"), 1)
         heading.addWidget(button("添加文件夹", "plus", self.add_folder))
         self.scan_button = button("更新索引", "refresh-cw", self.start_scan, primary=True)
         heading.addWidget(self.scan_button)
@@ -562,20 +562,19 @@ class DesktopViews(DesktopInteractions):
 
     def _build_privacy_tab(self):
         tab, layout = page_layout()
-        section(layout, "数据与隐私")
+        section(layout, "资料如何保存")
         for title, content in [
-            ("本地处理", "文件、聊天正文、OCR 和向量索引默认不上传。模型首次使用可能需要联网下载。"),
-            ("主动授权的范围", "仅扫描所选文件夹，微信仅通过本机 Alpha API 或主动导入读取。"),
-            ("原文件保持不变", "不删除、移动或重命名原文件；不发送微信消息，不读取客户端密钥。"),
-            ("凭证与存储", "Token 只在本次运行内存中保留。聊天正文、上下文与索引在本地明文存储。"),
+            ("读取范围", "仅读取你选择的目录和会话。原文件和微信记录保持不变。"),
+            ("本机索引", "聊天和可搜索的正文以明文保存在这台电脑。OCR 和语义模型首次使用可能需要下载。"),
+            ("连接凭证", "离线导入无需凭证。Alpha Token 只在本次运行中保留。"),
         ]:
             layout.addWidget(divider())
             layout.addWidget(label(title, "sectionTitle"))
             layout.addWidget(label(content, wrap=True))
         layout.addStretch(1)
         layout.addWidget(divider())
-        section(layout, "清空本地索引")
-        layout.addWidget(label("移除已索引的文件文本、聊天与向量，并关闭文件监控和微信自动同步。不会删除原文件、微信记录或已保存附件。", wrap=True))
+        section(layout, "移除索引数据")
+        layout.addWidget(label("清除本机索引，停止目录监控和微信自动同步。原文件及导出副本会保留。", wrap=True))
         clear = button("清空本地索引", "trash-2", self.clear_index)
         clear.setObjectName("dangerButton")
         layout.addWidget(clear, 0, Qt.AlignmentFlag.AlignLeft)

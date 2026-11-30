@@ -48,6 +48,9 @@ def test_one_click_batch_ui_without_picking_sessions(tmp_path, monkeypatch):
     panel = window.chat_panel
     window.show()
     window.tabs.setCurrentWidget(panel)
+    assert not panel.sync_button.isVisible()
+    panel.input_tabs.setCurrentIndex(1)
+    assert panel.sync_button.isVisible()
 
     def wait_task():
         end = time.monotonic() + 20
@@ -66,7 +69,9 @@ def test_one_click_batch_ui_without_picking_sessions(tmp_path, monkeypatch):
             app.processEvents()
             assert panel.sync_button.width() >= 160
             assert panel.accounts.width() >= 155
-            for widget in [panel.token, panel.sync_button, panel.cancel_button, panel.start_date]:
+            assert not panel.cancel_button.isVisible()  # Only an active task can be paused.
+            for widget in [panel.token, panel.sync_button, panel.start_date]:
+                assert widget.isVisible()
                 right = widget.mapTo(panel.viewport(), QPoint(widget.width(), 0)).x()
                 assert right <= panel.viewport().width()
             if output:

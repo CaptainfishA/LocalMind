@@ -4,16 +4,21 @@ from dataclasses import asdict
 from .chats import ChatStore
 from .embeddings import HashEmbeddingBackend
 from .indexer import IndexingService
-from .scanner import build_file_record
 
 
 def maintenance_targets(db):
     sources = [dict(row) for row in db.conn.execute(
         "SELECT * FROM chat_sources WHERE platform='wechat' ORDER BY id")]
-    paths = [row[0] for row in db.conn.execute("""SELECT DISTINCT f.path FROM files f
-        JOIN chat_attachments a ON a.file_id=f.id JOIN chat_messages m ON m.id=a.message_id
-        JOIN chat_sources s ON s.id=m.source_id WHERE s.platform='wechat'
-        AND f.scan_status!='chat' ORDER BY f.path""")]
+    # A current disk hash is not proof that the file is still the attachment.
+    paths = dict(db.conn.execute("""WITH refs AS (
+        SELECT f.path, CASE WHEN s.kind='wuuud_export' THEN
+            CASE WHEN l.path=f.path THEN NULLIF(l.sha256,'') END
+            ELSE COALESCE(NULLIF(a.linked_hash,''), f.file_hash) END AS pinned
+        FROM files f JOIN chat_attachments a ON a.file_id=f.id JOIN chat_messages m ON m.id=a.message_id
+        JOIN chat_sources s ON s.id=m.source_id LEFT JOIN chat_attachment_locations l ON l.attachment_id=a.id
+        WHERE s.platform='wechat' AND f.scan_status!='chat')
+        SELECT path, CASE WHEN COUNT(pinned)=COUNT(*) AND MIN(pinned)=MAX(pinned) THEN MIN(pinned) END
+        FROM refs GROUP BY path ORDER BY path"""))
     return sources, paths
 
 
@@ -23,6 +28,7 @@ def update_wechat_semantics(db, *, embedding_service, ocr_service,
                   updated_units=0, reused_units=0, files_total=0, file_summary={}, issues=[])
     if should_cancel():
         return {**report, "cancelled": True}
+    before = db.index_revisions()
     sources, paths = maintenance_targets(db)
     report.update(sources_total=len(sources), files_total=len(paths))
     if not sources and not paths:
@@ -39,20 +45,10 @@ def update_wechat_semantics(db, *, embedding_service, ocr_service,
     service = IndexingService(db, embedding_service=embedding_service, ocr_service=ocr_service)
     if paths:
         progress(f"更新 {len(paths)} 个已索引附件正文")
-        available = []
-        for path in paths:
-            if should_cancel():
-                return {**report, "cancelled": True}
-            try:
-                if build_file_record(path) is not None:
-                    available.append(path)
-            except OSError:
-                pass
-        if len(available) != len(paths):
-            report["issues"].append(f"{len(paths) - len(available)} 个附件不可读取；保留已有索引，请检查文件路径")
-        summary = service.index_paths(available, force_recheck=True, should_cancel=should_cancel, progress=progress)
+        summary = service.index_paths(list(paths), expected_hashes=paths, should_cancel=should_cancel, progress=progress)
+        if summary.unverified_paths:
+            report["issues"].append(f"{len(summary.unverified_paths)} 个附件已变更或不可读取；保留原正文，请重新定位")
         report["file_summary"] = asdict(summary)
-        report["changed"] = bool(summary.files_indexed or summary.errors)
         report["cancelled"] = summary.cancelled
         if summary.errors:
             report["issues"].append(f"{summary.errors} 个文件未完成，可在附件正文状态中查看")
@@ -71,10 +67,10 @@ def update_wechat_semantics(db, *, embedding_service, ocr_service,
             report["sources_done"] += 1
             report["updated_units"] += result["updated_units"]
             report["reused_units"] += result["reused_units"]
-            report["changed"] |= result["updated_units"] > 0
         except Exception as exc:
             if should_cancel():
                 report["cancelled"] = True
                 break
             report["issues"].append(f"会话 {number} 未完成（{type(exc).__name__}）")
+    report["changed"] = db.index_revisions() != before
     return report

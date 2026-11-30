@@ -3,10 +3,38 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 from time import perf_counter, sleep
+
+
+def sample_export(root, files):
+    from localmind.wuuud_export import MARKER
+    name, directory = "星河项目协作群", "conversations/team"
+    rows, inventory = [], {}
+    def record(path):
+        raw = path.read_bytes()
+        key = path.relative_to(root).as_posix()
+        inventory[key] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        return key
+    for i, path in enumerate(files, 1):
+        rows.append(dict(serverId=str(i), createTime=1792463400+i, renderType="file", content=path.name,
+                         title=path.name, senderDisplayName="示例联系人",
+                         offlineMedia=[{"kind": "file", "path": record(path)}]))
+    rows.append(dict(serverId="10", createTime=1792463425, renderType="quote", quoteServerId="1",
+                     content="这版报价包含客户反馈和验收安排。", senderDisplayName="示例同事"))
+    chat = root / directory / "messages.json"
+    chat.parent.mkdir(parents=True)
+    chat.write_text(json.dumps(dict(schemaVersion=1, account="演示账号", conversation={"username":"team","displayName":name},
+                                    messages=rows), ensure_ascii=False), encoding="utf-8")
+    record(chat)
+    (root / MARKER).write_text(json.dumps(dict(schemaVersion=1, artifactType="wechat-chat-incremental-folder",
+        account="演示账号", config={"format":"json","privacyMode":False}, files=inventory,
+        conversations={"team":{"directory":directory,"displayName":name,"messageCount":len(rows),"isGroup":True}}),
+        ensure_ascii=False), encoding="utf-8")
 
 
 def main():
@@ -22,15 +50,13 @@ def main():
     import pymupdf
     from docx import Document
     from openpyxl import Workbook
-    from localmind.chats import Attachment, ChatMessage, ChatStore
     from localmind.db import LocalMindDB
     from localmind.embeddings import EmbeddingService
     from localmind.indexer import IndexingService
-    from localmind.models import SearchQuery
     from localmind.ocr import OcrService
-    from localmind.reranker import RerankerService
-    from localmind.searcher import SearchService
+    from localmind.offline_import import import_wuuud, remember_export
     from localmind.ui import MainWindow
+    from localmind.wuuud_export import WuuudReader
 
     app = QApplication([])
     for font in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/segoeui.ttf"):
@@ -38,8 +64,9 @@ def main():
             QFontDatabase.addApplicationFont(font)
     with tempfile.TemporaryDirectory(prefix="localmind-ui-preview-") as temp:
         root = Path(temp)
-        files = root / "演示资料"
-        files.mkdir()
+        export = root / "演示资料"
+        files = export / "media" / "files"
+        files.mkdir(parents=True)
         samples = [
             ("星河项目_报价方案.docx", "星河项目报价方案\n交付范围：产品设计、交互原型与前端实现。\n报价总计 68,000 元。项目分为调研、设计和交付三个阶段。\n本方案已经根据客户反馈更新，包含验收安排与付款节点。"),
             ("星河项目_需求确认.docx", "星河项目需求确认\n本期报价涵盖工作台、搜索页与资料管理。\n双方确认验收时间为十月底，附件中列明设计交付物。"),
@@ -84,25 +111,24 @@ def main():
         embedding = EmbeddingService(force_hash=True)
         IndexingService(db, embedding_service=embedding, ocr_service=OcrService(enabled=False)).scan_and_index(
             [files], include_embeddings=False)
-        store = ChatStore(db)
-        for number, (name, content) in enumerate(samples[:3]):
-            store.ingest(platform="wechat", account="演示账号", conversation="星河项目协作群",
-                         source_key="synthetic-preview", kind="offline", messages=[
-                             ChatMessage(str(number), "这是本周确认的报价资料，包含客户反馈和验收安排。",
-                                         sender="示例联系人", sent_at="2026-10-20T02:30:00Z",
-                                         attachments=[Attachment(name, str(files / name))])])
+        sample_export(export, [files / name for name, _ in samples[:3]])
+        reader = WuuudReader(export)
+        scope = {"account": reader.account_key, "keys": list(reader.entries)}
+        imported = import_wuuud(db, export, cache_dir=root / "cache", scope=scope)
+        assert imported["ready"] == 3 and not imported["errors"]
+        remember_export(db, str(export), scope)
         window = MainWindow(db)
         try:
             window.setWindowTitle(window.windowTitle() + " - 界面预览（合成数据）")
-            window.search_input.setText("星河项目报价")
-            service = SearchService(db, embedding_service=embedding, reranker_service=RerankerService(enabled=False),
-                                    retrieval_mode="keyword")
-            start = perf_counter()
-            results = service.search(SearchQuery("星河项目报价"))
-            elapsed = (perf_counter() - start) * 1000
-            window._search_finished(results, service.last_diagnostics, {"total_ms": elapsed, "index_refresh_ms": 0})
             window.show()
             app.processEvents()
+            window.search_input.setText("星河项目报价")
+            window.run_search()
+            deadline = perf_counter() + 30
+            while window.search_busy and perf_counter() < deadline:
+                app.processEvents()
+                sleep(.01)
+            assert window.results, window.search_status.text()
             output = Path(args.output).resolve()
             output.mkdir(parents=True, exist_ok=True)
             def wait_preview():

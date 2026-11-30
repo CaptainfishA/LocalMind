@@ -26,7 +26,6 @@ from .ocr import OcrService
 from .reranker import RerankerService
 from .runtime import detect_runtime_capabilities, resolve_reranker_runtime
 from .searcher import SearchCancelled, SearchDiagnostics, SearchService
-from .chat_ui import WeFlowPanel
 from .ui_formatting import display_time, plain_tooltip, result_source_label
 
 
@@ -1214,8 +1213,9 @@ class MainWindow(DesktopViews, QMainWindow):
                          if part.source_type != "chat" and part.page_no), result.page_no)
             sheet = next((part.sheet_name for part in result.supporting_evidence
                           if part.source_type != "chat" and part.sheet_name), result.sheet_name)
+            expected = attachment["sha256"] if attachment and attachment.get("source_kind") == "wuuud_export" else ""
             self.file_preview.set_target(result.path, page=page, sheet=sheet, revision=self._index_revision,
-                                         anchor=result.preview_anchor)
+                                         expected_hash=expected, anchor=result.preview_anchor)
         elif result.result_kind == "attachment_pending" and attachment:
             from .wechat_files import AttachmentLocator
             cached = self.db.conn.execute("SELECT * FROM chat_attachment_locations WHERE attachment_id=?",
@@ -1357,7 +1357,11 @@ class MainWindow(DesktopViews, QMainWindow):
         if not result:
             return
         if result.result_kind == "file":
-            self.perform_file_action(result.path, action)
+            if result.attachment_id and result.chat_source and result.chat_source.source_key.startswith("wuuud:"):
+                if self._guard_attachment_action(result):
+                    self.chat_panel.locate_attachment(result.attachment_id, action)
+            else:
+                self.perform_file_action(result.path, action)
         elif result.result_kind == "attachment_pending" and self._guard_attachment_action(result):
             self.chat_panel.locate_attachment(result.attachment_id, action)
 
@@ -1551,6 +1555,7 @@ class MainWindow(DesktopViews, QMainWindow):
         self.chat_panel.active_scope = None
         self.chat_panel.scope_label.setText("指定会话" if self.chat_panel.single_session.isChecked() else "选择会话")
         self.db.clear_index()
+        self.chat_panel.clear_feedback()
         self.search_index_dirty.emit()
         self._has_search = False
         self._displayed_request = self._pending_request = None
@@ -1595,9 +1600,8 @@ class MainWindow(DesktopViews, QMainWindow):
         self.embedding_runtime_label.setText(f"最近索引：{active_device}  {runtime_note}")
         cache = model_cache_stats(self.cache_dir)
         self.cache_path_input.setText(str(cache.path))
-        self.cache_status_label.setText(
-            f"{cache.files} 个缓存文件，共 {format_bytes(cache.bytes_total)}；更换位置不会自动搬移旧缓存。"
-        )
+        self.cache_status_label.setText(f"{cache.files:,} 个文件 · {format_bytes(cache.bytes_total)}")
+        self.cache_path_input.setToolTip("更换位置不会自动迁移旧缓存")
         ocr_status = self.db.get_setting("ocr_runtime_status", "unchecked")
         ocr_error = self.db.get_setting("ocr_load_error", "")
         ocr_messages = {

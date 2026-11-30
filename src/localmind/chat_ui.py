@@ -6,15 +6,11 @@ from threading import Event
 
 from PySide6.QtCore import QDate, QDateTime, QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QScrollArea, QSpinBox, QStyle, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget, QProgressBar, QTabWidget, QToolButton,
-)
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QScrollArea, QTableWidgetItem
 
 from .chats import ChatStore, digest, parse_export
 from .db import LocalMindDB
+from .desktop.widgets import result_icon
 from .embeddings import EmbeddingService
 from .weflow import SyncCancelled, WeFlowClient, WeFlowError, sync_session
 from .weflow_batch import batch_summary, load_batch, sync_all_sessions
@@ -24,6 +20,8 @@ from .weflow_metadata import AlphaMetadata, MetadataCache
 from .wechat_files import AttachmentLocator
 from .chat_indexing import content_status, index_attachments
 from .ocr import OcrService
+from .offline_import import import_wuuud, last_export, remember_export
+from .wuuud_export import WuuudReader
 
 
 class WeFlowWorker(QObject):
@@ -61,7 +59,10 @@ class WeFlowWorker(QObject):
         kind = payload["kind"]
         result = {"kind": kind, "changed": False}
         try:
-            if kind == "scope_metadata":
+            if kind == "wuuud_catalog":
+                reader = WuuudReader(payload["path"])
+                result.update(path=payload["path"], account=reader.account_key, entries=reader.catalog())
+            elif kind == "scope_metadata":
                 result["operation"] = payload["operation"]
                 result["connection_key"] = digest(payload["url"] + "\0" + payload["token"])
                 key = (result["connection_key"], payload.get("api_account"))
@@ -90,7 +91,13 @@ class WeFlowWorker(QObject):
             else:
                 db = LocalMindDB(self.db_path)
                 store = ChatStore(db)
-                if kind in {"sync", "bulk", "import", "attachment_index", "semantic_update"}:
+                if kind == "wuuud":
+                    result.update(import_wuuud(
+                        db, payload["path"], cache_dir=payload["cache"], documents=payload["documents"],
+                        images=payload["images"], scope=payload["scope"], should_cancel=self.cancel.is_set, progress=self.progress.emit))
+                    if result["conversations"] or result["empty_conversations"]:
+                        remember_export(db, payload["path"], payload["scope"])
+                elif kind in {"sync", "bulk", "import", "attachment_index", "semantic_update"}:
                     config = (payload["cache"], payload["device"], kind == "semantic_update")
                     if self.model_config != config:
                         self.embedding = EmbeddingService(cache_dir=config[0], device=config[1], local_files_only=config[2])
@@ -148,8 +155,10 @@ class WeFlowWorker(QObject):
                         db.set_setting("embedding_load_error", embedding.load_error or "")
                 elif kind in {"locate", "bind"}:
                     result.update(attachment=payload["attachment"], action=payload.get("action"))
+                    result["offline_export"] = payload.get("offline_export", False)
                     locator = AttachmentLocator(
-                        db, client_factory=lambda: WeFlowClient(payload["url"], payload["token"], account=payload.get("api_account")),
+                        db, client_factory=None if result["offline_export"] else
+                        lambda: WeFlowClient(payload["url"], payload["token"], account=payload.get("api_account")),
                         cache_dir=payload["cache"], root=payload.get("file_root", ""),
                         cancel=self.cancel.is_set, progress=self.progress.emit)
                     if kind == "locate":
@@ -161,7 +170,7 @@ class WeFlowWorker(QObject):
                         store.bind(payload["attachment"], int(target["id"]))
                 elif kind == "remove":
                     store.remove_source(payload["source"])
-                if kind not in {"bulk", "attachment_index", "semantic_update"}:
+                if kind not in {"bulk", "wuuud", "attachment_index", "semantic_update"}:
                     result["changed"] = True
         except Exception as exc:
             # Transport errors are sanitized by WeFlowClient; never log the request/token.
@@ -196,12 +205,17 @@ class WeFlowPanel(QScrollArea):
         self.setFrameShape(QScrollArea.Shape.NoFrame)
         from .desktop.chat_page import build_chat_page
         build_chat_page(self, host)
+        self.task_tab = self.input_tabs.currentIndex()
+        self.input_tabs.currentChanged.connect(lambda tab: self.task_line.setVisible(
+            self.busy or tab == self.task_tab and bool(self.status.text())))
         self.controls = [self.url, self.token, self.accounts, self.keyword, self.connect_button, self.sessions, self.start_date,
                          self.max_messages, self.incremental, self.sync_button, self.import_button,
                          self.remove_button, self.bind_button, self.folder_button, self.single_session, self.period, self.auto]
         self.controls += [self.open_attachment_button, self.index_attachments_button, self.choose_root_button,
-                          self.clear_root_button, self.semantic_update_button]
+                          self.clear_root_button, self.semantic_update_button, self.wuuud_button,
+                          self.update_export_button, self.offline_documents, self.offline_images]
         self.attachment_table.cellDoubleClicked.connect(lambda *_: self.open_attachment())
+        self.attachment_table.itemSelectionChanged.connect(self.update_attachment_actions)
         self.thread = QThread(self)
         self.worker = WeFlowWorker(str(host.db.db_path), self.cancel)
         self.worker.moveToThread(self.thread)
@@ -228,37 +242,6 @@ class WeFlowPanel(QScrollArea):
         self.scope_changed()
         self.refresh()
 
-    def button(self, text, icon, callback):
-        from .desktop.widgets import button
-        glyphs = {
-            QStyle.StandardPixmap.SP_BrowserReload: "refresh-cw",
-            QStyle.StandardPixmap.SP_ArrowDown: "download",
-            QStyle.StandardPixmap.SP_MediaPause: "pause",
-            QStyle.StandardPixmap.SP_DirOpenIcon: "folder",
-            QStyle.StandardPixmap.SP_DialogResetButton: "x",
-            QStyle.StandardPixmap.SP_DialogOpenButton: "external-link",
-            QStyle.StandardPixmap.SP_TrashIcon: "trash-2",
-            QStyle.StandardPixmap.SP_FileLinkIcon: "link",
-            QStyle.StandardPixmap.SP_FileDialogContentsView: "file-text",
-            QStyle.StandardPixmap.SP_FileDialogListView: "file",
-        }
-        return button(text, glyphs.get(icon, "file"), callback)
-
-    @staticmethod
-    def table(headers):
-        from .desktop.widgets import DataTable
-        table = DataTable(0, len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        table.verticalHeader().hide()
-        table.setAlternatingRowColors(False)
-        table.setWordWrap(False)
-        table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        table.verticalHeader().setDefaultSectionSize(48)
-        return table
 
     def toggle_advanced(self, checked):
         self.advanced.setVisible(checked)
@@ -389,7 +372,7 @@ class WeFlowPanel(QScrollArea):
         self.set_connection_status("未连接")
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
-        self.batch_counts.setText("待开始")
+        self.batch_counts.clear()
         self.snapshot_time.clear()
         self.reset_target()
 
@@ -409,11 +392,11 @@ class WeFlowPanel(QScrollArea):
     def toggle_auto(self, checked):
         if checked and not self.single_session.isChecked() and (not self.active_scope or not self.active_scope["account_id"]):
             self.auto.setChecked(False)
-            self.status.setText("请先连接提供稳定账号 ID 的 Alpha，并确认索引范围。")
+            self.notice("请先连接 Alpha 并确认索引范围。")
             return
         if checked and self.confirmed_target != self.target():
             self.auto.setChecked(False)
-            self.status.setText("请先完成当前范围的索引，再开启自动更新。")
+            self.notice("请先完成一次索引，再开启自动更新。")
             return
         self.timer.start() if checked else self.timer.stop()
 
@@ -421,10 +404,17 @@ class WeFlowPanel(QScrollArea):
         if not self.host._model_task_running() and self.confirmed_target == self.target():
             self.sync(automatic=True)
 
+    def notice(self, text):
+        self.task_tab = self.input_tabs.currentIndex()
+        self.task_line.show()
+        self.elapsed.clear()
+        self.status.setText(text)
+
     def launch(self, kind, **kwargs):
         if self.host._model_task_running():
-            self.status.setText("请等待当前搜索或索引任务完成。")
+            self.notice("请等待当前搜索或索引完成。")
             return False
+        self.notice("读取账号与会话" if kind == "bulk" else "处理中")
         self.busy = True
         self.host._update_result_controls()
         self.cancel.clear()
@@ -433,15 +423,17 @@ class WeFlowPanel(QScrollArea):
         self.update_elapsed()
         for widget in self.controls:
             widget.setEnabled(False)
-        self.cancel_button.setEnabled(kind in {"sessions", "scope", "scope_metadata", "sync", "bulk", "import", "locate", "attachment_index", "semantic_update"})
+        self.cancel_button.setEnabled(kind in {"sessions", "scope", "scope_metadata", "sync", "bulk", "wuuud", "wuuud_catalog", "import", "locate", "attachment_index", "semantic_update"})
+        self.cancel_button.setVisible(self.cancel_button.isEnabled())
+        self.progress_bar.show()
         self.progress_bar.setRange(0, 0)
-        self.status.setText("读取账号与会话" if kind == "bulk" else "处理中")
         if kind == "bulk":
             self.data_tabs.setCurrentIndex(2)
-        self.requested.emit({"kind": kind, "url": "" if kind == "semantic_update" else self.url.text(),
-                             "token": "" if kind == "semantic_update" else self.token.text(),
-                             "api_account": self.accounts.currentData(),
-                             "file_root": self.file_root.text(),
+        offline = kind in {"semantic_update", "wuuud", "wuuud_catalog", "import", "bind", "remove", "attachment_index"} or kwargs.get("offline_export", False)
+        self.requested.emit({"kind": kind, "url": "" if offline else self.url.text(),
+                             "token": "" if offline else self.token.text(),
+                             "api_account": None if offline else self.accounts.currentData(),
+                             "file_root": "" if offline else self.file_root.text(),
                              "cache": str(self.host.cache_dir), "device": self.host.embedding_device,
                              "ocr_enabled": self.host.enable_ocr.isChecked(),
                              "embeddings": self.host.enable_embedding.isChecked(), **kwargs})
@@ -469,10 +461,10 @@ class WeFlowPanel(QScrollArea):
         if self.busy or self.scope_dialog is not None:
             return
         if single and not self.sessions.currentData():
-            self.status.setText("请先读取并选择一个会话。")
+            self.notice("请先读取并选择一个会话。")
             return
         if not self.token.text().strip():
-            self.status.setText("请填写 Alpha / WeFlow API Token。")
+            self.notice("请填写 Alpha API Token。")
             self.token.setFocus()
             return
         if not self.accept_privacy(all_sessions=not single):
@@ -482,7 +474,7 @@ class WeFlowPanel(QScrollArea):
             self.launch("scope", keyword="")
             return
         if not single and (not self.active_scope or self.confirmed_target != self.target()):
-            self.status.setText("请重新确认索引范围。")
+            self.notice("请重新确认索引范围。")
             return
         start = max(0, int(self.start_date.date().startOfDay().toSecsSinceEpoch()))
         if self.launch("sync" if single else "bulk", session=self.sessions.currentData(), start=start,
@@ -532,8 +524,70 @@ class WeFlowPanel(QScrollArea):
         dialog.finished.connect(closed)
         dialog.open()
 
+    def accept_offline_privacy(self):
+        key = "wechat_offline_privacy_accepted"
+        if self.host.db.get_setting(key) == "1":
+            return True
+        answer = QMessageBox.question(self, "导入微信资料",
+            "聊天和附件正文将以明文存入本机索引。打开附件需要保留导出目录。继续导入？")
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self.host.db.set_setting(key, "1")
+        return True
+
+    def import_wuuud_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "选择 Wuuud 增量目录", last_export(self.host.db)[0])
+        if path and self.accept_offline_privacy():
+            self.launch("wuuud_catalog", path=path)
+
+    def update_wuuud_folder(self):
+        path, scope = last_export(self.host.db)
+        if path and self.accept_offline_privacy():
+            if scope:
+                self._start_wuuud(path, scope)
+            else:
+                self.launch("wuuud_catalog", path=path)
+
+    def _start_wuuud(self, path, scope):
+        self.offline_notes.hide()
+        self.offline_details_button.hide()
+        self.launch("wuuud", path=path, scope=scope, documents=self.offline_documents.isChecked(),
+                    images=self.offline_images.isChecked())
+
+    def _choose_export(self, result):
+        if result.get("error") or self.cancel.is_set():
+            self.status.setText(result.get("error") or "已取消导入")
+            return
+        from .desktop.export_scope import ExportScopeDialog
+        entries, path, account = result["entries"], result["path"], result["account"]
+        if len(entries) == 1:
+            keys = [entries[0][0]]
+        else:
+            last_path, scope = last_export(self.host.db)
+            previous = set(scope["keys"]) if last_path == path and scope and scope["account"] == account else None
+            dialog = ExportScopeDialog(entries, self, previous=previous)
+            try:
+                if not dialog.exec():
+                    self.status.setText("已取消导入")
+                    return
+                keys = dialog.keys()
+            finally:
+                dialog.deleteLater()
+        self._start_wuuud(path, {"account": account, "keys": keys})
+
+    def show_offline_details(self):
+        box = QMessageBox(self)
+        box.setWindowTitle("导入明细")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(self.offline_notes.text())
+        if len(self.offline_detail) < 800:
+            box.setInformativeText(self.offline_detail)
+        else:
+            box.setDetailedText(self.offline_detail)
+        box.exec()
+
     def import_export(self):
-        if not self.accept_privacy():
+        if not self.accept_offline_privacy():
             return
         path, _ = QFileDialog.getOpenFileName(self, "选择微信 ChatLab 导出", "", "ChatLab (*.json *.jsonl)")
         if not path:
@@ -549,6 +603,12 @@ class WeFlowPanel(QScrollArea):
         row = self.attachment_table.currentRow()
         if 0 <= row < len(self.attachments):
             self.bind_attachment(self.attachments[row]["id"])
+
+    def update_attachment_actions(self):
+        count = len(self.attachment_table.selectionModel().selectedRows())
+        self.bind_button.setEnabled(not self.busy and count == 1)
+        self.open_attachment_button.setEnabled(not self.busy and count == 1)
+        self.index_attachments_button.setEnabled(not self.busy and count > 0)
 
     def choose_file_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择微信文件存储目录", self.file_root.text())
@@ -593,7 +653,7 @@ class WeFlowPanel(QScrollArea):
 
     def update_semantic_index(self):
         if self.host._model_task_running():
-            self.status.setText("请等待当前搜索或索引任务完成。")
+            self.notice("请等待当前搜索或索引完成。")
             return
         from .semantic_maintenance import maintenance_targets
         sources, paths = maintenance_targets(self.host.db)
@@ -624,7 +684,8 @@ class WeFlowPanel(QScrollArea):
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0 if partial or result.get("cancelled") else 1)
         # Also recheck after a partial task whose last step raised unexpectedly.
-        self.host.search_index_dirty.emit()
+        if result.get("changed") or result.get("error"):
+            self.host.search_index_dirty.emit()
         self.host.refresh_stats()
         self.refresh()
         self.host.show_selected_result()
@@ -640,7 +701,8 @@ class WeFlowPanel(QScrollArea):
         self.status.setText(result.get("error") or f"{prefix} · {counts} · {result['seconds']:.2f} 秒")
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0 if result.get("error") or result.get("cancelled") else 1)
-        self.host.search_index_dirty.emit()
+        if result.get("changed") or result.get("error"):
+            self.host.search_index_dirty.emit()
         self.host.refresh_stats()
         self.refresh()
         self.host.show_selected_result()
@@ -656,7 +718,10 @@ class WeFlowPanel(QScrollArea):
             box.exec()
 
     def locate_attachment(self, attachment_id, action):
-        if not self.launch("locate", attachment=attachment_id, action=action):
+        source = self.host.db.conn.execute("""SELECT s.kind FROM chat_attachments a
+            JOIN chat_messages m ON m.id=a.message_id JOIN chat_sources s ON s.id=m.source_id WHERE a.id=?""",
+            (attachment_id,)).fetchone()
+        if not self.launch("locate", attachment=attachment_id, action=action, offline_export=bool(source and source[0] == "wuuud_export")):
             QMessageBox.information(self, "任务进行中", "请等待当前搜索或索引任务完成后再打开附件。")
             return
         for button in self.host.file_actions:
@@ -675,12 +740,18 @@ class WeFlowPanel(QScrollArea):
             box.setWindowTitle("附件暂时无法打开")
             box.setTextFormat(Qt.TextFormat.PlainText)
             box.setText(result["error"])
-            root = box.addButton("设置微信文件目录", QMessageBox.ButtonRole.ActionRole)
+            offline = result.get("offline_export", False)
+            root = box.addButton("重新选择导出目录" if offline else "设置微信文件目录", QMessageBox.ButtonRole.ActionRole)
             bind = box.addButton("关联已保存文件", QMessageBox.ButtonRole.ActionRole)
             box.addButton(QMessageBox.StandardButton.Cancel)
             box.exec()
-            if box.clickedButton() == root and self.choose_file_root():
-                self.locate_attachment(result["attachment"], result.get("action"))
+            if box.clickedButton() == root:
+                if offline:
+                    self.host.tabs.setCurrentWidget(self)
+                    self.input_tabs.setCurrentIndex(0)
+                    self.import_wuuud_folder()
+                elif self.choose_file_root():
+                    self.locate_attachment(result["attachment"], result.get("action"))
             elif box.clickedButton() == bind:
                 self.bind_attachment(result["attachment"], result.get("action"))
             return
@@ -699,8 +770,9 @@ class WeFlowPanel(QScrollArea):
 
     def remove_source(self):
         row = self.source_table.currentRow()
-        if 0 <= row < len(self.sources) and QMessageBox.question(self, "移除会话索引", "删除该会话在 LocalMind 中的消息、向量与同步检查点？微信和本地文件不会改变。") == QMessageBox.StandardButton.Yes:
-            self.auto.setChecked(False)
+        if 0 <= row < len(self.sources) and QMessageBox.question(self, "移除会话索引", "移除这个会话及其独有的附件正文索引？其他来源仍在使用的文件索引会保留，不删除磁盘文件。") == QMessageBox.StandardButton.Yes:
+            if self.sources[row]["kind"] == "weflow_api":
+                self.reset_target()
             self.launch("remove", source=self.sources[row]["id"])
 
     @Slot(object)
@@ -711,9 +783,33 @@ class WeFlowPanel(QScrollArea):
         self.elapsed.setText(f"{result['seconds']:.2f} 秒")
         for widget in self.controls:
             widget.setEnabled(True)
+        self.update_attachment_actions()
+        self.task_line.setVisible(self.input_tabs.currentIndex() == self.task_tab)
         self.keyword.setEnabled(self.single_session.isChecked())
         self.sessions.setEnabled(self.single_session.isChecked())
         self.cancel_button.setEnabled(False)
+        self.cancel_button.hide()
+        self.progress_bar.hide()
+        self.update_export_button.setEnabled(bool(last_export(self.host.db)[0]))
+        if result["kind"] == "wuuud_catalog":
+            self.elapsed.clear()
+            self._choose_export(result)
+            if not self.busy:
+                self.host._queue_file_events([])
+            return
+        if result["kind"] == "wuuud":
+            from .desktop.chat_page import import_feedback
+            title, notes, self.offline_detail = import_feedback(result)
+            self.status.setText(title)
+            self.offline_notes.setText(notes)
+            self.offline_notes.show()
+            self.offline_details_button.setVisible(bool(self.offline_detail))
+            if result.get("changed") or result.get("error"):
+                self.host.search_index_dirty.emit()
+                self.host.refresh_stats()
+            self.refresh()
+            self.host._queue_file_events([])
+            return
         if result["kind"] == "semantic_update":
             self.finish_semantic_update(result)
             self.host._queue_file_events([])
@@ -811,44 +907,72 @@ class WeFlowPanel(QScrollArea):
                 self.status.setText("连接配置已改变，请重新选择索引范围。")
 
     def refresh(self):
+        path, _ = last_export(self.host.db)
+        self.update_export_button.setEnabled(bool(path) and not self.busy)
+        self.update_export_button.setToolTip(f"沿用上次会话范围\n{path}" if path else "首次导入后可用")
         self.sources = ChatStore(self.host.db).sources()
         attachments = self.host.db.conn.execute("SELECT COUNT(*) FROM chat_attachments").fetchone()[0]
-        self.overview.setText(f"{len(self.sources)} 个会话 · {sum(row['messages'] for row in self.sources)} 条消息 · {attachments} 个附件")
+        self.overview.setText(f"{len(self.sources):,} 个会话 · {sum(row['messages'] for row in self.sources):,} 条消息")
         self.data_tabs.setTabText(0, f"附件 · {attachments}")
         self.data_tabs.setTabText(1, f"已索引会话 · {len(self.sources)}")
         if not self.busy and not self.host.db.conn.execute("SELECT 1 FROM settings WHERE key LIKE 'weflow_batch:%' LIMIT 1").fetchone():
             self.job_rows = []
             self.task_table.setRowCount(0)
-            self.batch_counts.setText("待开始")
+            self.batch_counts.clear()
             self.snapshot_time.clear()
         self.source_table.setRowCount(len(self.sources))
         for i, source in enumerate(self.sources):
             for j, key in enumerate(["account", "conversation", "messages", "kind"]):
-                value = {"weflow_api": "本机 API", "import": "离线导入"}.get(source[key], source[key]) if key == "kind" else source[key]
+                value = {"weflow_api": "本机 API", "import": "ChatLab 导入", "wuuud_export": "Wuuud 导出"}.get(source[key], source[key]) if key == "kind" else source[key]
                 self.source_table.setItem(i, j, QTableWidgetItem(str(value)))
         self.refresh_attachments()
 
-    def refresh_attachments(self):
+    def clear_feedback(self):
+        self.offline_notes.clear()
+        self.offline_notes.hide()
+        self.offline_detail = ""
+        self.offline_details_button.hide()
+        self.status.clear()
+        self.status.setToolTip("")
+        self.task_line.hide()
+
+    def refresh_attachments(self, page=0):
         row = self.source_table.currentRow()
         source_id = self.sources[row]["id"] if 0 <= row < len(self.sources) else None
-        self.attachments = ChatStore(self.host.db).attachments(source_id)
+        self.attachment_page = page
+        size = 100
+        rows = ChatStore(self.host.db).attachments(source_id, media_filter=self.attachment_types.currentData(),
+            name=self.attachment_search.text().strip(), limit=size+1, offset=page*size)
+        self.attachments = rows[:size]
+        self.prev_attachments.setEnabled(page > 0)
+        self.next_attachments.setEnabled(len(rows) > size)
+        self.attachment_range.setText(f"{page*size+1}–{page*size+len(self.attachments)}" if self.attachments else "")
+        self.attachment_table.setCurrentCell(-1, -1)
+        self.attachment_table.clearSelection()
         self.attachment_table.setRowCount(len(self.attachments))
         states = {"manual": "人工确认", "path": "路径匹配", "hash": "哈希匹配", "missing": "未找到", "candidate": "同名待确认", "ambiguous": "多个候选"}
+        model = self.host.db.get_setting("embedding_model")
         for i, att in enumerate(self.attachments):
-            state = states.get(att["link_state"], att["link_state"]) if att["file_id"] else states.get(att["link_state"], "未找到")
-            if not att["file_id"] and att["link_state"] in {"hash", "path", "manual"}:
-                state = "本地文件已移除"
-            if not att["file_id"] and att["local_path"]:
-                state = "已定位（打开时复核）"
+            state = states.get(att["link_state"], "未找到")
+            if att["source_kind"] == "wuuud_export":
+                state = "已定位" if att["local_path"] else "待定位"
+            elif not att["file_id"]:
+                if att["local_path"]:
+                    state = "已定位"
+                elif att["link_state"] in {"hash", "path", "manual"}:
+                    state = "文件已移除"
             sender = f"转发者: {att['sender']}" if att["origin"] else att["sender"]
-            indexed = content_status(att, include_embeddings=self.host.enable_embedding.isChecked(),
-                                     model_name=self.host.db.get_setting("embedding_model"))
-            for j, value in enumerate([att["name"], att["conversation"], sender, state, indexed, att["local_path"] or "未定位"]):
+            indexed = content_status(att, include_embeddings=self.host.enable_embedding.isChecked(), model_name=model)
+            for j, value in enumerate([att["name"], att["conversation"], sender, state, indexed]):
                 item = QTableWidgetItem(str(value))
+                if j == 0:
+                    item.setIcon(result_icon(Path(att["name"]).suffix))
                 detail = att["content_error"] if j == 4 else ""
                 item.setToolTip(str(value) + ("\n" + att["origin"] if att["origin"] and j in {0, 2} else "")
+                                + ("\n" + att["local_path"] if att["local_path"] and j in {0, 3} else "")
                                 + ("\n" + detail if detail else ""))
                 self.attachment_table.setItem(i, j, item)
+        self.update_attachment_actions()
 
     def shutdown(self):
         self.timer.stop()

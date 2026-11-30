@@ -187,12 +187,12 @@ def _app_attachment(root) -> tuple[list[Attachment], str | None]:
     return [Attachment(name=name, size=size, md5=md5)], reply
 
 
-def _xml_attachment(raw: str) -> tuple[list[Attachment], str | None]:
-    # Compatibility helper for callers probing an optional raw field.
-    try:
-        return _app_attachment(_xml_root(raw))
-    except MessageContentError:
-        return [], None
+def decode_forward_record(raw: str):
+    """Decode an offline recordinfo using the same bounded parser as Alpha."""
+    result = _forward_content(_xml_root(raw))
+    if result is None:
+        raise content_error("forward_unsupported")
+    return result
 
 
 def _forward_content(root) -> tuple[str, list[Attachment], bool, tuple[ForwardItem, ...]] | None:

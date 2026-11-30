@@ -35,6 +35,7 @@ def test_weflow_ui_mock_sync_privacy_and_screenshots(tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(str(args)))
     window = MainWindow(db)
     panel = window.chat_panel
+    panel.input_tabs.setCurrentIndex(1)
     panel.single_session.setChecked(True)
     window.show()
 

@@ -67,15 +67,22 @@ def local_file(value):
     return path
 
 
-def file_digest(path, cancel=lambda: False):
+EXPORT_VERIFY_LIMIT = 2 * 1024 ** 3
+
+
+def file_digest(path, cancel=lambda: False, *, limit=MAX_FILE_SIZE_BYTES):
     before = path.stat()
-    if before.st_size > MAX_FILE_SIZE_BYTES:
-        raise WeFlowError("附件超过当前 50 MB 校验上限，可打开所在目录后手动查看", code="file_limit")
+    if before.st_size > limit:
+        raise WeFlowError(f"附件超过当前 {limit // (1024 ** 2)} MB 校验上限，可打开所在目录后手动查看", code="file_limit")
     sha, md5 = hashlib.sha256(), hashlib.md5()
+    read = 0
     with path.open("rb") as stream:
         while block := stream.read(1024 * 1024):
             if cancel():
                 raise SyncCancelled("附件定位已取消")
+            read += len(block)
+            if read > before.st_size:
+                raise WeFlowError("附件在校验期间发生变化，请重试", code="file_changed")
             sha.update(block)
             md5.update(block)
     after = path.stat()
@@ -112,8 +119,12 @@ class AttachmentLocator:
         return digest(json.dumps([att[k] for k in ("message_id", "name", "size", "md5", "sha256", "origin")]))
 
     def remember(self, att, path, origin, *, expected_sha=""):
+        if origin == "wuuud_export" or att["source_kind"] == "wuuud_export" and origin != "manual":
+            from .wuuud_export import checked_export_path
+            checked_export_path(Path(path))
         path = local_file(str(path))
-        sha, md5, size = file_digest(path, self.cancel)
+        limit = EXPORT_VERIFY_LIMIT if att["source_kind"] == "wuuud_export" and att["sha256"] and origin != "manual" else MAX_FILE_SIZE_BYTES
+        sha, md5, size = file_digest(path, self.cancel, limit=limit)
         if expected_sha and sha != expected_sha:
             raise WeFlowError("附件缓存内容已变化，请重新定位", code="file_changed")
         if origin != "manual" and ((att["size"] is not None and att["size"] != size)
@@ -126,7 +137,7 @@ class AttachmentLocator:
                 ON CONFLICT(attachment_id) DO UPDATE SET signature=excluded.signature,path=excluded.path,
                 sha256=excluded.sha256,origin=excluded.origin""",
                 (att["id"], self.signature(att), str(path), sha, origin))
-        return {"path": str(path), "origin": origin, "attachment": att["id"]}
+        return {"path": str(path), "sha256": sha, "origin": origin, "attachment": att["id"]}
 
     def bind(self, attachment_id, path):
         result = self.remember(self.attachment(attachment_id), path, "manual")
@@ -149,7 +160,8 @@ class AttachmentLocator:
                 if isinstance(exc, SyncCancelled):
                     raise
                 last_error = exc
-        if att["indexed_path"] and not att["indexed_path"].startswith(CHAT_PREFIX):
+        if (att["indexed_path"] and not att["indexed_path"].startswith(CHAT_PREFIX)
+                and not (last_error and cached and att["indexed_path"] == cached["path"])):
             try:
                 return self.remember(att, att["indexed_path"], "manual" if att["link_state"] == "manual" else "indexed")
             except WeFlowError as exc:
@@ -165,6 +177,11 @@ class AttachmentLocator:
         except WeFlowError as exc:
             if isinstance(exc, SyncCancelled):
                 raise
+            if att["source_kind"] == "wuuud_export":
+                if exc.code != "file_unlocated":
+                    raise
+                raise WeFlowError("没有可校验的 Wuuud 导出副本。请补导附件并更新目录，或关联已保存文件",
+                                  code="file_offline") from None
         candidates = self.candidates(att)
         if candidates:
             if att["kind"] == "explicit" and (att["md5"] or att["sha256"]):

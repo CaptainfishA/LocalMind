@@ -144,7 +144,10 @@ class OcrService:
                 created_at=utc_now_iso(),
             )
 
-    def ocr_pdf_pages(self, pdf_path: str | Path, *, max_pages: int = PDF_OCR_PAGE_LIMIT) -> list[OcrResult]:
+    def ocr_pdf_pages(self, pdf_path: str | Path, *, page_numbers: list[int] | None = None,
+                      max_pages: int = PDF_OCR_PAGE_LIMIT) -> list[OcrResult]:
+        if not self.enabled:
+            return [OcrResult(text="", status="disabled")]
         self._ensure_engine()
         if self._engine is None:
             return [
@@ -162,15 +165,15 @@ class OcrService:
 
         results: list[OcrResult] = []
         with pymupdf.open(pdf_path) as doc:
-            page_count = min(doc.page_count, max_pages)
+            pages = range(1, min(doc.page_count, max_pages) + 1) if page_numbers is None else page_numbers[:max_pages]
             with tempfile.TemporaryDirectory(prefix="localmind_pdf_ocr_") as tmp:
                 tmp_dir = Path(tmp)
-                for index in range(page_count):
-                    page = doc.load_page(index)
+                for number in pages:
+                    page = doc.load_page(number - 1)
                     pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
-                    image_path = tmp_dir / f"page-{index + 1}.png"
+                    image_path = tmp_dir / f"page-{number}.png"
                     pix.save(image_path)
-                    results.append(self.ocr_image(image_path, page_no=index + 1))
+                    results.append(self.ocr_image(image_path, page_no=number))
         return results
 
     def _predict(self, image_path: str | Path) -> Any:

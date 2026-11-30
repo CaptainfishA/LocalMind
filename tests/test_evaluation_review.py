@@ -87,6 +87,42 @@ def test_confirm_resume_export(dataset):
     assert not payload["independent_test_set"]
 
 
+def test_frozen_baseline_keeps_evidence_separate_and_ignores_suggestions(source, tmp_path):
+    from localmind.evaluation.review_baseline import evaluate
+
+    db = LocalMindDB(source)
+    try:
+        with db.conn:
+            db.conn.execute("UPDATE chunks SET chunk_text='天青石编号' WHERE file_id=1")
+            db.conn.execute("""INSERT INTO files(id,path,name,ext,size,created_at,modified_at,scan_status,parse_status,ocr_status)
+                VALUES(36,'localmind-chat://1','方案.txt','txt',0,'','','chat','parsed','not_required')""")
+            db.conn.execute("INSERT INTO chunks(id,file_id,chunk_text,source_type,created_at) VALUES(36,36,'邻居谈到斑铜矿','chat','')")
+            db.conn.execute("INSERT INTO chat_units VALUES(36,36,1,1,'unit','')")
+    finally:
+        db.close()
+    root = tmp_path / "frozen"
+    build(source, root, count=5)
+    store = ReviewStore(root)
+    first = next(fid for fid, d in store.documents.items() if d["source_file_id"] == 1)
+    decoy = next(fid for fid in store.ids if fid != first)
+    state = copy.deepcopy(store.state)
+    for q, (evidence, text) in zip(state["questions"], [
+        ("content", "天青石编号"), ("chat", "斑铜矿"), ("content", "斑铜矿")]):
+        q.update(text=text, evidence=evidence, status="confirmed", notes="需包含该矿物名",
+                 suggested_file=decoy, judgments={first: 3})
+    state["questions"][3].update(text="找天青石编号的签字原件", evidence="content",
+        status="confirmed", notes="没有签字原件", outcome="no_complete_answer", all_reviewed=True,
+        judgments={fid: int(fid == first) for fid in store.ids})
+    store.save(state)
+    before = (root / "review.json").read_bytes()
+    report = evaluate(ReviewStore(root))
+    assert report["first_judged_positive_ranks_at_5"] == [1, 1, None]
+    assert report["known_positive_hits_at_5"] == 2 and report["excluded"] == 1
+    assert report["no_complete_answer"] == report["no_complete_answer_with_results"] == 1
+    assert "斑铜矿" not in json.dumps(report, ensure_ascii=False)
+    assert (root / "review.json").read_bytes() == before
+
+
 @pytest.mark.parametrize("change", [
     {"text": ""}, {"notes": ""}, {"judgments": {}}, {"outcome": "uncertain"},
     {"judgments": {"foreign": 3}}, {"judgments": {"f0001": True}},

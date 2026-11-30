@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +27,7 @@ class ScanSummary:
     files_removed: int = 0
     errors: int = 0
     cancelled: bool = False
+    unverified_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -215,6 +216,7 @@ class IndexingService:
         *,
         include_embeddings: bool = True,
         force_recheck: bool = True,
+        expected_hashes: dict[str, str | None] | None = None,
         progress: ProgressCallback | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> ScanSummary:
@@ -261,10 +263,17 @@ class IndexingService:
             if should_cancel and should_cancel():
                 summary.cancelled = True
                 break
-            record = build_file_record(path)
+            record = build_file_record(path, include_hash=expected_hashes is not None)
+            if expected_hashes is not None and (record is None or not record.file_hash
+                                                or record.file_hash != expected_hashes[str(path)]):
+                summary.files_skipped += 1
+                summary.unverified_paths.append(str(path))
+                continue
             if record is None:
                 summary.files_skipped += 1
                 continue
+            if expected_hashes is not None:
+                record.scan_status = "attachment"
             summary.files_seen += 1
             try:
                 prepared = self._prepare_file(
@@ -272,6 +281,7 @@ class IndexingService:
                     include_embeddings=include_embeddings,
                     embedding_model_name=embedding_model,
                     force_recheck=force_recheck,
+                    verified_hash=record.file_hash,
                     progress=progress,
                 )
                 if prepared is None:
@@ -329,9 +339,12 @@ class IndexingService:
         include_embeddings: bool,
         embedding_model_name: str | None,
         force_recheck: bool = False,
+        verified_hash: str | None = None,
         progress: ProgressCallback | None = None,
     ) -> PreparedFileIndex | None:
         previous = self.db.get_file_by_path(record.path)
+        if previous and record.scan_status == "attachment":
+            record.scan_status = previous["scan_status"]  # Never demote an independently indexed file.
         vectors_ready = bool(
             previous
             and embedding_model_name
@@ -341,18 +354,24 @@ class IndexingService:
             previous
             and int(previous["size"]) == record.size
             and str(previous["modified_at"]) == record.modified_at
+            and previous["created_at"] == record.created_at
+            and previous["scan_status"] == record.scan_status
+            and previous["name"] == record.name and previous["ext"] == record.ext
+            and bool(previous["needs_ocr"]) == record.needs_ocr
         )
+        ocr_complete = not self.ocr_service.enabled or (previous is not None and
+            previous["ocr_status"] in {"done", "empty", "not_required", "page_limit"})
         index_complete = bool(
             previous
             and previous["parse_status"] in {"parsed", "empty"}
             and previous["text_index_version"] == TEXT_INDEX_VERSION
-            and (not self.ocr_service.enabled or previous["ocr_status"] in {"done", "empty", "not_required"})
+            and ocr_complete
             and (not include_embeddings or vectors_ready or previous["parse_status"] == "empty")
         )
-        if metadata_unchanged and index_complete and not force_recheck:
+        if metadata_unchanged and index_complete and not force_recheck and (not verified_hash or verified_hash == previous["file_hash"]):
             return None
 
-        record.file_hash = hash_file(Path(record.path))
+        record.file_hash = verified_hash or hash_file(Path(record.path))
         same_content = bool(
             previous
             and previous["file_hash"] is not None
@@ -360,10 +379,11 @@ class IndexingService:
             and previous["parse_status"] in {"parsed", "empty"}
         )
         if same_content and index_complete:
-            self.db.update_file_metadata(record)
+            if not metadata_unchanged:
+                self.db.update_file_metadata(record)
             return None
 
-        if same_content and (not self.ocr_service.enabled or previous["ocr_status"] in {"done", "empty", "not_required"}):
+        if same_content and ocr_complete:
             if progress:
                 progress(f"复用已解析文字并更新语义分块：{record.name}")
             rows = self.db.conn.execute("SELECT * FROM chunks WHERE file_id=? ORDER BY id", (previous["id"],))
@@ -373,6 +393,14 @@ class IndexingService:
         if progress:
             progress(f"解析：{record.name}")
         chunks, parse_status, ocr_status = self.parser.parse(record.path)
+        if same_content and ocr_status == "partial" and record.ext == "pdf":
+            # A transient OCR failure on a retry must not discard a known-good page of the same file.
+            fresh = {c.page_no for c in chunks if c.source_type == "ocr_pdf"}
+            rows = self.db.conn.execute("SELECT * FROM chunks WHERE file_id=? AND source_type='ocr_pdf' ORDER BY id",
+                                        (previous["id"],))
+            chunks.extend(TextChunk(**{k: r[k] for k in TextChunk.__dataclass_fields__})
+                          for r in rows if r["page_no"] not in fresh)
+            chunks.sort(key=lambda c: c.page_no)
         if self.ocr_service.enabled and ocr_status in {"failed", "skipped"}:
             raise RuntimeError(self.ocr_service.load_error or f"OCR 未完成：{ocr_status}")
         latest = build_file_record(record.path)
