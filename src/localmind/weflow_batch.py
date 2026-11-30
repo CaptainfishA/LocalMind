@@ -5,7 +5,7 @@ import json
 import time
 
 from .chats import MAX_MESSAGES, digest
-from .weflow import SyncCancelled, WeFlowError, sync_session
+from .weflow import SyncCancelled, WeFlowError, session_source_key, sync_session
 from .weflow_protocol import ISSUE_LABELS
 from .weflow_scope import validate_scope
 
@@ -25,6 +25,24 @@ def load_batch(db, client) -> dict | None:
     except (TypeError, ValueError):
         pass
     return None
+
+
+def invalidate_source_batch(conn, source):
+    # Older jobs lack base_url; their persisted API message identity pins the exact account and session.
+    known = {("weflow_batch:" + digest(url + "\0" + (account or "legacy")), sid) for url, account, sid in
+             conn.execute("""SELECT DISTINCT i.base_url,i.account_id,i.conversation_id FROM chat_api_messages i
+                 JOIN chat_messages m ON m.id=i.message_id WHERE m.source_id=?""", (source["id"],))}
+    for key, raw in conn.execute("SELECT key,value FROM settings WHERE key LIKE 'weflow_batch:%'").fetchall():
+        try:
+            job = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(job, dict) or job.get("owner") != source["account"]:
+            continue
+        url = job.get("base_url")
+        if any((key, row["id"]) in known or url and session_source_key(url, job["owner"], row["id"]) == source["source_key"]
+               for row in job.get("sessions", []) if isinstance(row, dict) and isinstance(row.get("id"), str)):
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
 
 
 def batch_summary(job: dict) -> dict:
@@ -72,7 +90,7 @@ def sync_all_sessions(db, client, *, start: int, end: int | None = None, increme
         job = {"version": 2, "start": start, "end": end, "embeddings": bool(embedding_service), "scope_id": scope_id,
                "owner": None, "sessions": [{**row, "status": "pending"} for row in sessions]}
     job["new_sessions"] = len(set(available) - set(scope["known_ids"])) if scope is not None else 0
-    job.update(state="running", max_messages=max_messages)
+    job.update(state="running", max_messages=max_messages, base_url=client.base_url)
     key = batch_key(client)
 
     def save():

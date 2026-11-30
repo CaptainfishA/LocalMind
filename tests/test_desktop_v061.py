@@ -126,7 +126,8 @@ def test_empty_library_routes_to_existing_setup_without_network(tmp_path, monkey
         window.focus_search()
         window.empty_wechat_button.click()
         assert window.tabs.currentWidget() == window.chat_panel
-        assert not window.chat_panel.busy and window.chat_panel.token.hasFocus()
+        assert not window.chat_panel.busy and window.chat_panel.wuuud_button.hasFocus()
+        assert window.chat_panel.input_tabs.currentIndex() == 0 and not window.chat_panel.token.isVisible()
     finally:
         window.close()
         app.processEvents()

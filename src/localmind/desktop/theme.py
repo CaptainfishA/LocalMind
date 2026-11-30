@@ -20,9 +20,15 @@ QPushButton#navButton { text-align: left; padding: 0 12px; border: 0; background
 QPushButton#navButton:hover { background: #e8edee; }
 QPushButton#navButton:checked { background: #e0eee8; color: #17664e; font-weight: 600; }
 QFrame#workspaceHeader { background: white; border-bottom: 1px solid #e9edef; }
-QLabel#pageTitle { font-size: 19px; font-weight: 600; }
-QLabel#pageContext, QLabel#mutedText, QLabel#searchStatus { color: #7b858d; }
+QLabel#pageTitle { font-size: 19px; font-weight: 600; background: transparent; }
+QLabel#pageContext, QLabel#mutedText, QLabel#searchStatus { background: transparent; color: #65717a; }
 QLabel#sectionTitle { font-size: 16px; font-weight: 600; }
+QTabBar#sourceSwitch { background: #edf1f3; border-radius: 6px; }
+QTabBar#sourceSwitch::tab { color: #50616b; padding: 7px 16px; margin: 2px; border: 1px solid transparent; border-radius: 4px; }
+QTabBar#sourceSwitch::tab:selected { background: white; border-color: #cbdad5; color: #195f4a; }
+QTreeWidget { border: 1px solid #dde4e6; border-radius: 5px; outline: none; }
+QTreeWidget::item { min-height: 30px; padding: 0 5px; }
+QTreeWidget::item:selected { background: #e2efe8; color: #173a2e; }
 QLabel#statusChip { color: #237b63; background: #eef6f1; padding: 5px 10px; border-radius: 5px; font-size: 12px; }
 QFrame#divider { background: #e8edef; border: 0; max-height: 1px; }
 QLineEdit, QComboBox, QDateEdit, QSpinBox {
@@ -69,7 +75,7 @@ QTableWidget, QTableView, QListWidget, QPlainTextEdit, QTextEdit {
 QTableView::item, QListWidget::item { border: 0; padding: 8px; }
 QTableView::item:selected { background: #eaf4ed; color: #20382c; }
 QTableView::item:hover, QListWidget::item:hover { background: #f3f7f4; }
-QHeaderView::section { background: #f8faf9; color: #849088; padding: 10px; border: 0; border-bottom: 1px solid #e9eeeb; font-weight: 400; font-size: 12px; }
+QHeaderView::section { background: #f8faf9; color: #63736a; padding: 10px; border: 0; border-bottom: 1px solid #e9eeeb; font-weight: 400; font-size: 12px; }
 QTableWidget#resultTable { alternate-background-color: white; }
 QFrame#previewPanel { background: #fbfcfc; border-left: 1px solid #e5eae7; }
 QFrame#previewPanel QPlainTextEdit { background: #fbfcfc; padding: 6px 0; }

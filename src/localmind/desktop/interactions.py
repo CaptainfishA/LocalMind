@@ -139,4 +139,5 @@ class DesktopInteractions:
 
     def _open_wechat_setup(self):
         self.tabs.setCurrentIndex(1)
-        self.chat_panel.token.setFocus()
+        self.chat_panel.input_tabs.setCurrentIndex(0)
+        self.chat_panel.wuuud_button.setFocus()

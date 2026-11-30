@@ -481,9 +481,10 @@ class ChatTimeline(QWidget):
         menu.addAction("复制消息", self.copy_message)
         menu.addAction("查看完整消息", self.inspect)
         row = self.model.rows[index.row()]
-        menu.addAction("从 Alpha 读取附近消息…", lambda: self.read_remote("around"))
-        if row["forwarded"]:
-            menu.addAction("从 Alpha 读取转发记录…", lambda: self.read_remote("forward"))
+        if self.has_alpha_source():
+            menu.addAction("从 Alpha 读取附近消息…", lambda: self.read_remote("around"))
+            if row["forwarded"]:
+                menu.addAction("从 Alpha 读取转发记录…", lambda: self.read_remote("forward"))
         for att in row["attachments"][:20]:
             menu.addAction("预览 / 定位：" + att["name"][:50], lambda a=att: self._attachment(row, a))
         menu.exec(self.view.viewport().mapToGlobal(point))
@@ -506,7 +507,8 @@ class ChatTimeline(QWidget):
         action.setEnabled(bool(selected and selected.components))
         menu.addAction("恢复引用 / 回复分组", self.restore_rules)
         menu.addSeparator()
-        menu.addAction("从 Alpha 读取附近消息…", lambda: self.read_remote("around"))
+        if self.has_alpha_source():
+            menu.addAction("从 Alpha 读取附近消息…", lambda: self.read_remote("around"))
         menu.addAction("查看完整消息", self.inspect)
         menu.addAction("复制消息", self.copy_message)
         menu.addAction("消息附件", self.attachment_menu)
@@ -551,7 +553,7 @@ class ChatTimeline(QWidget):
         text.setStyleSheet("font-size: 16px;")
         text.setPlainText(row["body"])
         layout.addWidget(text, 1)
-        if row["forwarded"]:
+        if row["forwarded"] and self.has_alpha_source():
             layout.addWidget(button("从 Alpha 读取转发记录", "refresh-cw", lambda: self.read_remote("forward")))
         if row["attachments"]:
             files = QComboBox()
@@ -579,7 +581,13 @@ class ChatTimeline(QWidget):
         self.thread.quit()
         return self.thread.wait(3000)
 
+    def has_alpha_source(self):
+        group = self.selector.currentData()
+        return bool(group and group.refs and all(ref.source_key.startswith("weflow:") for ref in group.refs))
+
     def read_remote(self, kind):
+        if not self.has_alpha_source():
+            return
         row = self._selected()
         if row:
             self.remoteRequested.emit(self.result, self.selector.currentData(), row, kind)

@@ -3,28 +3,119 @@
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QProgressBar, QSpinBox, QStyle, QTabWidget, QToolButton,
+    QHeaderView, QLabel, QLineEdit, QProgressBar, QSpinBox, QTabBar, QTabWidget, QToolButton,
     QVBoxLayout, QWidget,
 )
 
+from .widgets import DataTable, button, divider, label
+
+
+def import_feedback(report):
+    if error := report.get("error"):
+        return ("导入已暂停" if report.get("cancelled") else "未能导入", error, "")
+    count, reused = report["conversations"], report["reused_conversations"]
+    if report["cancelled"]:
+        title = "导入已暂停"
+    elif report["errors"]:
+        title = "部分导入" if count else "未能导入"
+    elif not count:
+        title = "没有可导入的消息"
+    else:
+        title = "导入完成"
+    summary = f"{title} · {count:,} 个会话 · {report['received']:,} 条消息"
+    numbers = [f"{report['unique_files']:,} 个文件可定位", f"{report['ready']:,} 份正文可搜索"]
+    if reused:
+        numbers.append(f"复用 {reused:,} 个会话")
+    details = []
+    for key, text in (("empty_conversations", "个空会话"), ("oversized", "份超过 50 MiB，仅定位"),
+                      ("unsupported", "份格式不支持正文，仅定位"), ("empty", "份未提取到文字"),
+                      ("ocr_pending", "份正文待 OCR"), ("ocr_limited", "份 PDF 达到 OCR 页数上限"),
+                      ("partial_forwards", "条合并转发仅部分可读"),
+                      ("invalid_messages", "条消息格式不支持")):
+        if n := report[key]:
+            details.append(f"{n:,} {text}")
+    if n := report["content_issues"] - report["ocr_pending"] - report["ocr_limited"]:
+        details.append(f"{n:,} 份正文未完成，可在附件列表查看原因")
+    reasons = {"not_exported": "未随消息导出，请在 Wuuud 补导媒体", "file_mismatch": "与记录不符，请重新导出",
+               "file_missing": "已移除或目录不可读", "file_limit": "超过副本校验上限",
+               "file_changed": "校验时发生变化", "file_path_invalid": "路径无效"}
+    for code, n in report["media_issues"].items():
+        details.append(f"{n:,} 条附件引用{reasons.get(code, '无法读取')}")
+    if report["unavailable"]:
+        numbers.append(f"{report['unavailable']:,} 条附件待定位")
+    return summary, " · ".join(numbers), "\n".join(details + report["errors"])
+
+
+def _table(headers, empty_title):
+    table = DataTable(0, len(headers))
+    table.empty_title = empty_title
+    table.setHorizontalHeaderLabels(headers)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    table.verticalHeader().setDefaultSectionSize(44)
+    return table
+
 
 def build_chat_page(self, host):
-    from .widgets import icon
     page = QWidget()
     layout = QVBoxLayout(page)
     layout.setContentsMargins(24, 20, 24, 20)
     layout.setSpacing(12)
     heading_row = QHBoxLayout()
-    heading = QLabel("数据连接")
-    heading.setObjectName("sectionTitle")
     self.overview = QLabel()
     self.overview.setObjectName("mutedText")
     self.connection_status = QLabel("未连接")
     self.connection_status.setObjectName("connectionStatus")
-    heading_row.addWidget(heading)
-    heading_row.addWidget(self.overview, 1)
-    heading_row.addWidget(self.connection_status)
+    self.input_tabs = QTabBar()
+    self.input_tabs.setObjectName("sourceSwitch")
+    self.input_tabs.setDrawBase(False)
+    self.input_tabs.setExpanding(False)
+    self.input_tabs.addTab("离线导入")
+    self.input_tabs.addTab("Alpha 同步")
+    self.input_tabs.setAccessibleName("微信资料来源")
+    heading_row.addWidget(self.input_tabs)
+    heading_row.addStretch()
+    heading_row.addWidget(self.overview)
     layout.addLayout(heading_row)
+    offline_page = QWidget()
+    offline = QVBoxLayout(offline_page)
+    offline.setContentsMargins(0, 4, 0, 0)
+    offline_actions = QHBoxLayout()
+    self.wuuud_button = button("导入 Wuuud 目录", "folder", self.import_wuuud_folder, primary=True,
+                               tip="选择 Wuuud 导出的 JSON 增量目录")
+    self.update_export_button = button("更新上次导入", "refresh-cw", self.update_wuuud_folder)
+    self.import_button = button("导入 ChatLab", "file-text", self.import_export, tip="选择 ChatLab JSON 或 JSONL 文件")
+    for control in (self.wuuud_button, self.update_export_button, self.import_button):
+        offline_actions.addWidget(control)
+    offline_actions.addStretch()
+    offline.addLayout(offline_actions)
+    options_row = QHBoxLayout()
+    self.offline_documents = QCheckBox("文档正文")
+    self.offline_documents.setChecked(True)
+    self.offline_images = QCheckBox("图片文字（OCR）")
+    self.offline_images.setToolTip("导入时一并处理图片和扫描 PDF；首次使用可能需要下载 OCR 模型")
+    options_row.addWidget(self.offline_documents)
+    options_row.addWidget(self.offline_images)
+    options_row.addStretch()
+    offline.addLayout(options_row)
+    self.offline_notes = QLabel()
+    self.offline_notes.setObjectName("mutedText")
+    self.offline_notes.setWordWrap(True)
+    self.offline_notes.setTextFormat(Qt.TextFormat.PlainText)
+    self.offline_notes.hide()
+    feedback = QHBoxLayout()
+    feedback.addWidget(self.offline_notes, 1)
+    self.offline_details_button = button("导入明细", "circle-help", self.show_offline_details, compact=True)
+    self.offline_details_button.hide()
+    feedback.addWidget(self.offline_details_button)
+    offline.addLayout(feedback)
+    layout.addWidget(offline_page)
+    alpha_page = QWidget()
+    alpha = QVBoxLayout(alpha_page)
+    alpha.setContentsMargins(0, 4, 0, 0)
+    layout.addWidget(alpha_page)
+    alpha_page.hide()
+    self.input_tabs.currentChanged.connect(lambda index: offline_page.setVisible(index == 0))
+    self.input_tabs.currentChanged.connect(lambda index: alpha_page.setVisible(index == 1))
     self.url = QLineEdit(host.db.get_setting("weflow_url", "http://127.0.0.1:5031"))
     self.token = QLineEdit()
     self.token.setEchoMode(QLineEdit.EchoMode.Password)
@@ -40,15 +131,16 @@ def build_chat_page(self, host):
     connection.addWidget(QLabel("访问凭证"))
     connection.addWidget(self.token, 1)
     connection.addWidget(self.accounts)
-    self.connect_button = self.button("连接", QStyle.StandardPixmap.SP_BrowserReload, self.load_sessions)
+    self.connect_button = button("连接", "refresh-cw", self.load_sessions)
     self.connect_button.setMinimumWidth(90)
     self.connect_button.setToolTip("验证连接并刷新账号、会话列表")
     connection.addWidget(self.connect_button)
-    layout.addLayout(connection)
+    connection.addWidget(self.connection_status)
+    alpha.addLayout(connection)
 
     self.period = QComboBox()
-    for label, days in [("近 30 天", 30), ("近 90 天", 90), ("全部历史", 0), ("自定义", -1)]:
-        self.period.addItem(label, days)
+    for title, days in [("近 30 天", 30), ("近 90 天", 90), ("全部历史", 0), ("自定义", -1)]:
+        self.period.addItem(title, days)
     self.period.setFixedWidth(125)
     self.period.setToolTip("全部历史仍受单会话累计 20000 条 / 20 MB 上限约束，超限会明确标记失败")
     self.start_date = QDateEdit(QDate.currentDate().addDays(-30))
@@ -64,22 +156,17 @@ def build_chat_page(self, host):
     self.start_date.setFixedWidth(140)
     self.scope_label = QLabel("选择会话")
     self.scope_label.setObjectName("scopeLabel")
-    self.sync_button = self.button("一键建立索引", QStyle.StandardPixmap.SP_ArrowDown, self.sync)
-    self.sync_button.setObjectName("primaryButton")
-    self.sync_button.setIcon(icon("download", "#ffffff"))
+    self.sync_button = button("一键建立索引", "download", self.sync, primary=True)
     self.sync_button.setMinimumWidth(160)
-    self.cancel_button = self.button("暂停", QStyle.StandardPixmap.SP_MediaPause, self.pause)
-    self.cancel_button.setText("")
-    self.cancel_button.setAccessibleName("暂停同步")
-    self.cancel_button.setFixedWidth(36)
+    self.cancel_button = button("暂停任务", "pause", self.pause, compact=True)
     self.cancel_button.setEnabled(False)
+    self.cancel_button.hide()
     commands = QHBoxLayout()
     for widget in [self.scope_label, self.period, self.start_date, QLabel("至今")]:
         commands.addWidget(widget)
     commands.addStretch()
     commands.addWidget(self.sync_button)
-    commands.addWidget(self.cancel_button)
-    layout.addLayout(commands)
+    alpha.addLayout(commands)
     self.auto = QCheckBox("自动更新（5 分钟）")
     self.advanced_button = QToolButton()
     self.advanced_button.setText("高级设置")
@@ -90,7 +177,7 @@ def build_chat_page(self, host):
     options.addWidget(self.auto)
     options.addStretch()
     options.addWidget(self.advanced_button)
-    layout.addLayout(options)
+    alpha.addLayout(options)
 
     self.advanced = QWidget()
     advanced = QVBoxLayout(self.advanced)
@@ -102,10 +189,8 @@ def build_chat_page(self, host):
     self.file_root.setPlaceholderText("未配置")
     root_row = QHBoxLayout()
     root_row.addWidget(self.file_root, 1)
-    self.choose_root_button = self.button("选择目录", QStyle.StandardPixmap.SP_DirOpenIcon, self.choose_file_root)
-    self.choose_root_button.setToolTip("选择微信设置中显示的文件存储目录；只查文件名，不进行全文索引")
-    self.clear_root_button = self.button("", QStyle.StandardPixmap.SP_DialogResetButton, self.clear_file_root)
-    self.clear_root_button.setToolTip("取消微信文件目录")
+    self.choose_root_button = button("选择目录", "folder", self.choose_file_root, tip="选择微信文件目录，仅用于定位")
+    self.clear_root_button = button("取消微信文件目录", "x", self.clear_file_root, compact=True)
     root_row.addWidget(self.choose_root_button)
     root_row.addWidget(self.clear_root_button)
     form.addRow("微信文件目录", root_row)
@@ -129,38 +214,41 @@ def build_chat_page(self, host):
     self.max_messages.setToolTip("超过上限的会话会单独标记失败，不会截断后宣称完成；单会话累计上限 20000 条")
     self.incremental = QCheckBox("增量同步")
     self.incremental.setChecked(True)
-    self.import_button = self.button("导入 ChatLab", QStyle.StandardPixmap.SP_DialogOpenButton, self.import_export)
     limits = QHBoxLayout()
     limits.addWidget(QLabel("单次上限"))
     limits.addWidget(self.max_messages)
     limits.addWidget(self.incremental)
     limits.addStretch()
-    limits.addWidget(self.import_button)
     advanced.addLayout(limits)
     self.advanced.hide()
-    layout.addWidget(self.advanced)
+    alpha.addWidget(self.advanced)
     self.advanced_button.toggled.connect(self.toggle_advanced)
     self.single_session.toggled.connect(self.scope_changed)
     self.period.currentIndexChanged.connect(self.change_period)
     self.start_date.dateChanged.connect(self.date_changed)
 
     progress_row = QHBoxLayout()
-    self.status = QLabel("尚未建立任务")
+    self.status = QLabel()
     self.status.setTextFormat(Qt.TextFormat.PlainText)
     self.status.setWordWrap(True)
-    self.status.setMinimumHeight(22)
     self.elapsed = QLabel()
     self.elapsed.setObjectName("mutedText")
     progress_row.addWidget(self.status, 1)
     progress_row.addWidget(self.elapsed)
-    layout.addLayout(progress_row)
+    progress_row.addWidget(self.cancel_button)
+    self.task_line = QWidget()
+    progress_row.setContentsMargins(0, 0, 0, 0)
+    self.task_line.setLayout(progress_row)
+    self.task_line.hide()
+    layout.addWidget(self.task_line)
     self.progress_bar = QProgressBar()
     self.progress_bar.setRange(0, 1)
     self.progress_bar.setValue(0)
     self.progress_bar.setTextVisible(False)
     self.progress_bar.setFixedHeight(6)
+    self.progress_bar.hide()
     layout.addWidget(self.progress_bar)
-    self.batch_counts = QLabel("待开始")
+    self.batch_counts = QLabel()
     self.batch_counts.setWordWrap(True)
     self.batch_counts.setObjectName("mutedText")
     self.snapshot_time = QLabel()
@@ -168,7 +256,8 @@ def build_chat_page(self, host):
     counts = QHBoxLayout()
     counts.addWidget(self.batch_counts, 1)
     counts.addWidget(self.snapshot_time)
-    layout.addLayout(counts)
+    alpha.addLayout(counts)
+    layout.addWidget(divider())
 
     self.data_tabs = QTabWidget()
     self.data_tabs.setObjectName("chatDataTabs")
@@ -176,14 +265,13 @@ def build_chat_page(self, host):
     source_page = QWidget()
     source_layout = QVBoxLayout(source_page)
     source_layout.setContentsMargins(0, 8, 0, 0)
-    self.source_table = self.table(["账号", "会话", "消息数", "来源"])
+    self.source_table = _table(["账号", "会话", "消息数", "来源"], "尚未导入会话")
     self.source_table.itemSelectionChanged.connect(self.refresh_attachments)
     source_actions = QHBoxLayout()
-    self.remove_button = self.button("移除会话索引", QStyle.StandardPixmap.SP_TrashIcon, self.remove_source)
+    self.remove_button = button("移除会话索引", "trash-2", self.remove_source)
     source_actions.addWidget(self.remove_button)
     source_actions.addStretch()
-    self.semantic_update_button = self.button("更新本地语义索引", QStyle.StandardPixmap.SP_BrowserReload,
-                                             self.update_semantic_index)
+    self.semantic_update_button = button("更新本地语义索引", "refresh-cw", self.update_semantic_index)
     self.semantic_update_button.setToolTip("更新全部已导入微信会话和已索引附件正文，不连接 Alpha")
     source_actions.addWidget(self.semantic_update_button)
     source_layout.addLayout(source_actions)
@@ -191,22 +279,39 @@ def build_chat_page(self, host):
     attachment_page = QWidget()
     attachment_layout = QVBoxLayout(attachment_page)
     attachment_layout.setContentsMargins(0, 8, 0, 0)
-    self.attachment_table = self.table(["文件名", "会话", "发送者", "关联状态", "正文索引", "本地路径"])
+    self.attachment_table = _table(["文件名", "会话", "发送者", "文件位置", "正文"], "暂无附件")
+    header = self.attachment_table.horizontalHeader()
+    for column, width in enumerate((146, 104, 92, 138), 1):
+        header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(column, width)
     self.attachment_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
     self.attachment_table.setMinimumHeight(230)
+    toolbar = QHBoxLayout()
+    self.attachment_search = QLineEdit()
+    self.attachment_search.setPlaceholderText("查找附件名称")
+    self.attachment_search.setClearButtonEnabled(True)
+    self.attachment_search.textChanged.connect(lambda _: self.refresh_attachments())
+    toolbar.addWidget(self.attachment_search, 1)
+    self.attachment_types = QComboBox()
+    self.attachment_types.setAccessibleName("筛选附件类型")
+    for title, value in (("全部类型", None), ("文档", "documents"), ("图片", "images")):
+        self.attachment_types.addItem(title, value)
+    self.attachment_types.currentIndexChanged.connect(lambda _: self.refresh_attachments())
+    toolbar.addWidget(self.attachment_types)
+    self.attachment_range = label("")
+    toolbar.addWidget(self.attachment_range)
+    self.prev_attachments = button("上一页", "chevron-left", lambda: self.refresh_attachments(self.attachment_page - 1), compact=True)
+    self.next_attachments = button("下一页", "chevron-right", lambda: self.refresh_attachments(self.attachment_page + 1), compact=True)
+    toolbar.addWidget(self.prev_attachments)
+    toolbar.addWidget(self.next_attachments)
+    attachment_layout.addLayout(toolbar)
     attachment_layout.addWidget(self.attachment_table, 1)
     attachment_actions = QHBoxLayout()
-    self.bind_button = self.button("关联本地文件", QStyle.StandardPixmap.SP_FileLinkIcon, self.bind_selected)
-    self.open_attachment_button = self.button("打开附件", QStyle.StandardPixmap.SP_DialogOpenButton, self.open_attachment)
-    self.index_attachments_button = self.button("索引所选正文", QStyle.StandardPixmap.SP_FileDialogContentsView,
-                                                self.index_selected_attachments)
-    self.folder_button = self.button("添加附件目录", QStyle.StandardPixmap.SP_DirOpenIcon, host.add_folder)
-    self.all_attachments_button = self.button("全部附件", QStyle.StandardPixmap.SP_FileDialogListView, self.show_all_attachments)
-    for control in (self.bind_button, self.folder_button, self.all_attachments_button):
-        control.setAccessibleName(control.text())
-        control.setToolTip(control.text())
-        control.setText("")
-        control.setFixedWidth(36)
+    self.bind_button = button("关联本地文件", "link", self.bind_selected, compact=True)
+    self.open_attachment_button = button("打开附件", "external-link", self.open_attachment)
+    self.index_attachments_button = button("索引所选正文", "file-text", self.index_selected_attachments)
+    self.folder_button = button("添加附件目录", "folder", host.add_folder, compact=True)
+    self.all_attachments_button = button("所有会话的附件", "message-circle", self.show_all_attachments, compact=True)
     attachment_actions.addWidget(self.open_attachment_button)
     attachment_actions.addWidget(self.bind_button)
     attachment_actions.addWidget(self.index_attachments_button)
@@ -214,9 +319,11 @@ def build_chat_page(self, host):
     attachment_actions.addWidget(self.all_attachments_button)
     attachment_actions.addStretch()
     attachment_layout.addLayout(attachment_actions)
-    self.task_table = self.table(["会话", "状态", "已读取 / 待重试", "耗时", "说明"])
+    self.task_table = _table(["会话", "状态", "已读取 / 待重试", "耗时", "说明"], "暂无同步任务")
     self.task_table.setMinimumHeight(230)
     self.data_tabs.addTab(attachment_page, "附件")
     self.data_tabs.addTab(source_page, "已索引会话")
-    self.data_tabs.addTab(self.task_table, "任务明细")
+    self.data_tabs.addTab(self.task_table, "同步明细")
+    self.data_tabs.setTabVisible(2, False)
+    self.input_tabs.currentChanged.connect(lambda source: self.data_tabs.setTabVisible(2, source == 1))
     self.setWidget(page)

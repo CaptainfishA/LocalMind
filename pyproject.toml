@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localmind-demo"
-version = "0.7.0a3"
+version = "0.7.0a5"
 description = "Local-first AI file search and organization demo for Chinese Windows users."
 readme = "README.md"
 license = "AGPL-3.0-only"

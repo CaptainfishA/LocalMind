@@ -16,7 +16,7 @@ from .chats import ChatMessage, ChatStore, MAX_IMPORT_BYTES, MAX_MESSAGES, diges
 from .models import utc_now_iso
 from .weflow_protocol import (
     ALPHA_SESSION_PAGE_SIZE, MAX_SESSION_PAGES, MESSAGE_PAGE_SIZE,
-    WeFlowError, _api_error, _xml_attachment, decode_messages, integer, session_page,
+    WeFlowError, _api_error, decode_messages, integer, session_page,
 )
 
 REFERENCE_REVISION = "2f23e72cebf7f309a0f4d129307d16d7b0cd41c3"
@@ -293,12 +293,16 @@ class WeFlowClient:
                 "api_identities": api_identities}, list(collected.values())
 
 
+def session_source_key(base_url, owner, session_id):
+    return "weflow:" + digest("\0".join([base_url, owner, session_id]))
+
+
 def sync_session(db, client: WeFlowClient, session_id: str, *, start: int, end: int | None = None,
                  incremental=True, max_messages=MAX_MESSAGES, embedding_service=None,
                  should_cancel=lambda: False, progress=lambda _: None, _identity: dict | None = None) -> dict:
     end = int(time.time()) if end is None else end
     identity = _identity or client.identity(session_id, end)
-    source_key = "weflow:" + digest("\0".join([client.base_url, identity["owner"], session_id]))
+    source_key = session_source_key(client.base_url, identity["owner"], session_id)
     checkpoint_key = "weflow_checkpoint:" + digest(source_key)
     checkpoint = json.loads(db.get_setting(checkpoint_key, "{}") or "{}")
     requested_start = start

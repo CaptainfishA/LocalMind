@@ -106,6 +106,7 @@ class LocalMindDB:
             );
 
             CREATE INDEX IF NOT EXISTS idx_files_ext ON files(ext);
+            CREATE INDEX IF NOT EXISTS idx_files_path_chat ON files(path COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_files_modified ON files(modified_at);
             CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
             """
@@ -117,7 +118,39 @@ class LocalMindDB:
 
         init_chat_schema(self.conn)
         self._init_index_revisions()
+        self._migrate_chat_body_ownership()
+        # Old 'not_required' describes the document as a whole, not its individual pages.
+        if self.conn.execute("INSERT OR IGNORE INTO settings VALUES('pdf_page_ocr_v1','1')").rowcount:
+            self.conn.execute("""UPDATE files SET ocr_status='pending' WHERE ext='pdf' AND scan_status!='chat'
+                AND ocr_status IN ('not_required','done','empty')""")
         self.conn.commit()
+
+    def _migrate_chat_body_ownership(self):
+        if not self.conn.execute("INSERT OR IGNORE INTO settings VALUES('chat_body_ownership_v1','1')").rowcount:
+            return
+        self.conn.execute("""INSERT OR IGNORE INTO chat_body_owners SELECT m.source_id,a.file_id
+            FROM chat_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE a.file_id IS NOT NULL""")
+        # Older indexes did not label attachment-only copies. Preserve documented local scan roots.
+        roots = [Path(r[0]).absolute() for r in self.conn.execute("SELECT path FROM watched_folders UNION SELECT root_path FROM scan_jobs")]
+        legacy = self.conn.execute("""SELECT DISTINCT f.id,f.path FROM files f JOIN chat_attachment_locations l ON l.path=f.path
+            JOIN chat_attachments a ON a.id=l.attachment_id AND a.file_id=f.id JOIN chat_messages m ON m.id=a.message_id
+            JOIN chat_sources s ON s.id=m.source_id WHERE s.kind='wuuud_export' AND l.origin='wuuud_export'""").fetchall()
+        self.conn.executemany("UPDATE files SET scan_status='attachment' WHERE id=?", (
+            (fid,) for fid, path in legacy if not any(Path(path).absolute().is_relative_to(root) for root in roots)))
+        stale = self.conn.execute("""SELECT a.id,f.id FROM chat_attachments a JOIN files f ON f.id=a.file_id
+            JOIN chat_messages m ON m.id=a.message_id JOIN chat_sources s ON s.id=m.source_id
+            LEFT JOIN chat_attachment_locations l ON l.attachment_id=a.id
+            WHERE s.kind='wuuud_export' AND (f.file_hash IS NOT a.linked_hash OR
+                (l.path=f.path AND l.sha256 IS NOT f.file_hash))""").fetchall()
+        self.conn.executemany("UPDATE chat_attachments SET file_id=NULL,linked_hash=NULL,link_state='missing' WHERE id=?",
+                              ((aid,) for aid, _ in stale))
+        for fid in {fid for _, fid in stale}:
+            exclusive = self.conn.execute("""SELECT 1 FROM files f WHERE f.id=? AND f.scan_status='attachment'
+                AND NOT EXISTS(SELECT 1 FROM chat_attachments a WHERE a.file_id=f.id)
+                AND NOT EXISTS(SELECT 1 FROM chat_attachment_locations l WHERE l.path=f.path AND l.sha256=f.file_hash)""", (fid,))
+            if exclusive.fetchone():
+                self._delete_file_index_no_commit(fid)
+                self.conn.execute("DELETE FROM files WHERE id=?", (fid,))
 
     def _init_index_revisions(self) -> None:
         self.conn.execute("""CREATE TABLE IF NOT EXISTS index_revisions (
@@ -162,6 +195,10 @@ class LocalMindDB:
             raise
         finally:
             self.conn.execute(f"RELEASE {name}")
+
+    def index_transaction(self):
+        """Also nest safely when a source and its attachment checkpoint are imported together."""
+        return self._savepoint("localmind_index_write")
 
     @contextmanager
     def search_snapshot(self):
@@ -763,6 +800,7 @@ class LocalMindDB:
         self.conn.execute("DELETE FROM settings WHERE key LIKE 'weflow_checkpoint:%'")
         self.conn.execute("DELETE FROM settings WHERE key LIKE 'weflow_batch:%'")
         self.conn.execute("DELETE FROM settings WHERE key LIKE 'weflow_scope:%'")
+        self.conn.execute("DELETE FROM settings WHERE key='wuuud_last_export'")
         self.conn.execute("DELETE FROM chunk_fts")
         self.conn.execute("DELETE FROM vectors")
         self.conn.execute("DELETE FROM chunks")
