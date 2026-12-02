@@ -7,22 +7,28 @@ from PySide6.QtCore import QDir
 QDir.addSearchPath("localmindicons", str(Path(__file__).parent / "assets" / "icons"))
 
 APP_STYLESHEET = """
-QWidget { background: #ffffff; color: #252b32; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
+QWidget { background: #ffffff; color: #253739; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif; font-size: 15px; }
 QMainWindow, QDialog { background: #ffffff; }
 QWidget#workspace, QScrollArea, QStackedWidget { background: #ffffff; }
-QFrame#sidebar { background: #f3f5f6; border-right: 1px solid #e2e7e8; }
+QFrame#sidebar { background: #f0f5f3; border-right: 1px solid #dce5e1; }
 QFrame#sidebar QLabel { background: transparent; }
 QLabel#brand { font-family: 'Segoe UI'; font-size: 19px; font-weight: 700; color: #20362e; }
-QFrame#sidebar QLabel#brandMark { background: #237b63; border-radius: 8px; }
+QFrame#sidebar QLabel#brandMark { background: transparent; }
 QLabel#navCaption { color: #8b939b; font-size: 11px; padding: 8px 10px 4px; }
 QLabel#versionLabel { color: #92999f; font-family: 'Segoe UI'; font-size: 11px; }
 QPushButton#navButton { text-align: left; padding: 0 12px; border: 0; background: transparent; color: #58636c; font-weight: 400; }
 QPushButton#navButton:hover { background: #e8edee; }
-QPushButton#navButton:checked { background: #e0eee8; color: #17664e; font-weight: 600; }
+QPushButton#navButton:checked { background: #d6e9df; color: #105843; font-weight: 600; }
 QFrame#workspaceHeader { background: white; border-bottom: 1px solid #e9edef; }
-QLabel#pageTitle { font-size: 19px; font-weight: 600; background: transparent; }
+QLabel#pageTitle { font-size: 21px; font-weight: 600; background: transparent; }
 QLabel#pageContext, QLabel#mutedText, QLabel#searchStatus { background: transparent; color: #65717a; }
-QLabel#sectionTitle { font-size: 16px; font-weight: 600; }
+QLabel#sectionTitle { font-size: 17px; font-weight: 600; }
+QLabel#libraryTitle { color: #233d32; font-size: 20px; font-weight: 600; }
+QFrame#libraryOptions { border-left: 1px solid #dfe7e1; }
+QLabel#optionsCaption { color: #53645b; font-size: 14px; font-weight: 600; }
+QLabel#folderCount { background: #eaf2ed; color: #28644b; border-radius: 4px; padding: 2px 8px; }
+QLabel#activityLine, QLabel#emptyFolder { background: #f2f6f5; color: #405f55; padding: 5px 10px; border-radius: 4px; }
+QLabel#emptyFolder { border: 1px dashed #b8cbbf; font-size: 16px; }
 QTabBar#sourceSwitch { background: #edf1f3; border-radius: 6px; }
 QTabBar#sourceSwitch::tab { color: #50616b; padding: 7px 16px; margin: 2px; border: 1px solid transparent; border-radius: 4px; }
 QTabBar#sourceSwitch::tab:selected { background: white; border-color: #cbdad5; color: #195f4a; }

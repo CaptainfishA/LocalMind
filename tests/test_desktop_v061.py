@@ -31,6 +31,40 @@ def test_responsive_sidebar_and_focus_shortcuts(screen):
     assert window.nav_buttons[1].accessibleName() == "微信资料"
 
 
+def test_folder_page_preserves_paths_and_bounds_run_details(screen, tmp_path):
+    app, window, db, *_ = screen
+    from localmind.desktop.folders import refresh_jobs
+    from PySide6.QtWidgets import QPushButton
+    window.tabs.setCurrentIndex(2)
+    for parent in ("上半年", "下半年"):
+        folder = str(tmp_path / parent / "报价")
+        db.add_watched_folder(folder)
+        window.folder_list.add_path(folder)
+        db.create_scan_job(folder)
+    refresh_jobs(window)
+    app.processEvents()
+    assert window.folder_list.paths()[-2:] == [str(tmp_path / p / "报价") for p in ("上半年", "下半年")]
+    history = window.job_history.item(0)
+    assert window.folder_list.paths()[-1] in history.data(Qt.ItemDataRole.AccessibleDescriptionRole)
+    assert not window.progress_log.isVisible()
+    for n in range(210):
+        window._append_monitor_log(f"检查：{tmp_path / f'{n}.txt'}")
+    assert window.activity_label.text() == "检查 · 209.txt"
+    assert window.progress_log.document().blockCount() <= 160
+    next(b for b in window.findChildren(QPushButton) if b.accessibleName() == "运行明细").click()
+    assert window.progress_log.isVisible()
+
+
+def test_warmup_protects_cache_without_impersonating_a_user_task(screen):
+    _, window, *_ = screen
+    window._warming = True
+    try:
+        assert window._model_task_running()
+        assert not window._model_task_running(include_warmup=False)
+    finally:
+        window._warming = False
+
+
 def test_collapsed_filter_summary_reset_and_busy_guard(screen):
     app, window, *_ = screen
     query = window.search_input.text()

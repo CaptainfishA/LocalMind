@@ -40,6 +40,8 @@ def sample_export(root, files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--interactive", action="store_true")
+    parser.add_argument("--verify-quick-rank-cache", type=Path,
+                        help="Exercise the desktop action offline with an existing M3 cache")
     parser.add_argument("--output", default="benchmarks/results/ui-v062-preview")
     args = parser.parse_args()
     if not args.interactive:
@@ -59,13 +61,13 @@ def main():
     from localmind.wuuud_export import WuuudReader
 
     app = QApplication([])
-    for font in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/segoeui.ttf"):
+    for font in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/segoeui.ttf"):
         if Path(font).exists():
             QFontDatabase.addApplicationFont(font)
     with tempfile.TemporaryDirectory(prefix="localmind-ui-preview-") as temp:
         root = Path(temp)
         export = root / "演示资料"
-        files = export / "media" / "files"
+        files = export / "media" / "合同与报价"
         files.mkdir(parents=True)
         samples = [
             ("星河项目_报价方案.docx", "星河项目报价方案\n交付范围：产品设计、交互原型与前端实现。\n报价总计 68,000 元。项目分为调研、设计和交付三个阶段。\n本方案已经根据客户反馈更新，包含验收安排与付款节点。"),
@@ -106,11 +108,18 @@ def main():
         for key in ("startup_scan", "monitor_enabled", "embedding_enabled", "ocr_enabled", "reranker_enabled"):
             db.set_setting(key, "0")
         db.set_setting("search_retrieval_mode", "keyword")
-        db.set_setting("model_cache_dir", str(root / "cache"))
+        db.set_setting("model_cache_dir", str(args.verify_quick_rank_cache or root / "cache"))
+        db.set_setting("reranker_runtime", "cpu")
         db.add_watched_folder(str(files))
         embedding = EmbeddingService(force_hash=True)
-        IndexingService(db, embedding_service=embedding, ocr_service=OcrService(enabled=False)).scan_and_index(
-            [files], include_embeddings=False)
+        indexer = IndexingService(db, embedding_service=embedding, ocr_service=OcrService(enabled=False))
+        for name in ("交付清单", "会议纪要"):
+            directory = root / "项目资料" / name
+            directory.mkdir(parents=True)
+            (directory / "目录说明.txt").write_text(name, encoding="utf-8")
+            db.add_watched_folder(str(directory))
+            indexer.scan_and_index([directory], include_embeddings=False)
+        indexer.scan_and_index([files], include_embeddings=False)
         sample_export(export, [files / name for name, _ in samples[:3]])
         reader = WuuudReader(export)
         scope = {"account": reader.account_key, "keys": list(reader.entries)}
@@ -152,6 +161,29 @@ def main():
                 window.grab().save(str(output / f"chat-sources-{width}.png"))
                 window.chat_panel.data_tabs.setCurrentIndex(0)
             window.tabs.setCurrentIndex(0)
+            if args.verify_quick_rank_cache:
+                from unittest.mock import patch
+                from PySide6.QtWidgets import QMessageBox
+                baseline = [window._result_identity(item) for item in window.results]
+                def click_and_wait():
+                    assert window.quick_rank_button.isEnabled()
+                    window.quick_rank_button.click()
+                    until = perf_counter() + 90
+                    while window.search_busy and perf_counter() < until:
+                        app.processEvents()
+                        sleep(.01)
+                    assert not window.search_busy
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as prompt:
+                    click_and_wait()
+                    assert window._displayed_request.quick_rank and not prompt.called, window.search_status.text()
+                    assert "精排 4 段" in window.search_status.text()
+                    for width, height in ((980, 650), (1380, 860)):
+                        window.resize(width, height)
+                        app.processEvents()
+                        window.grab().save(str(output / f"quick-rank-{width}.png"))
+                    click_and_wait()
+                assert baseline == [window._result_identity(item) for item in window.results]
+                assert not window._displayed_request.quick_rank and db.get_setting("reranker_enabled") == "0"
             for ext in ("pdf", "xlsx", "docx"):
                 row = next(i for i, result in enumerate(window.results) if result.ext == ext)
                 window.result_table.selectRow(row)

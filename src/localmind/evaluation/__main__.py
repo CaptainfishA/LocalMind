@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from ..config import RERANKER_MODEL, RERANKER_MODELS
 from .dataset import build_text_subset, load_dataset, read_jsonl
 from .fixtures import build_answerability_fixtures, build_fixtures
 from .public_data import build_t2
@@ -44,12 +45,16 @@ def main() -> None:
     run.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     run.add_argument("--rerank", action="store_true")
     run.add_argument("--reranker-runtime", choices=["auto", "cuda", "onnx", "cpu"], default="auto")
-    run.add_argument("--rerank-top-k", type=int, default=30)
+    run.add_argument("--reranker-model", choices=tuple(RERANKER_MODELS), default=RERANKER_MODEL)
+    run.add_argument("--reranker-cache-dir", help="Use a separate model cache for offline comparisons")
+    run.add_argument("--rerank-top-k", type=int, help="Override desktop candidate budget (1 to 100)")
     run.add_argument("--hash", action="store_true", help="Functional smoke only, not real model quality")
     run.add_argument("--cache-dir")
     run.add_argument("--allow-download", action="store_true")
     run.add_argument("--ocr", action="store_true")
     args = parser.parse_args()
+    if args.command == "run" and args.rerank_top_k is not None and not 1 <= args.rerank_top_k <= 100:
+        parser.error("--rerank-top-k expects a number between 1 and 100")
     if args.command == "build-fixtures":
         print(build_fixtures(args.output, seed=args.seed, projects=args.projects))
     elif args.command == "build-answerability":
@@ -71,6 +76,7 @@ def main() -> None:
     else:
         report = run_evaluation(args.dataset, args.output, split=args.split, mode=args.mode, device=args.device,
                                 rerank=args.rerank, reranker_runtime=args.reranker_runtime,
+                                reranker_model=args.reranker_model, reranker_cache_dir=args.reranker_cache_dir,
                                 rerank_top_k=args.rerank_top_k, force_hash=args.hash, cache_dir=args.cache_dir,
                                 local_files_only=not args.allow_download, enable_ocr=args.ocr)
         print(json.dumps({"metrics": report["metrics"], "ranking_query_count": report["ranking_query_count"],

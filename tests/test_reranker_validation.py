@@ -84,10 +84,12 @@ def test_search_keeps_base_ranking_and_reports_real_failure_then_recovers(pendin
     after = search.search(query)
     assert [(hit.attachment_id, hit.chunk_id, hit.score) for hit in after] == before
     assert not calls and all(hit.reranker_score is None for hit in after)
+    assert search.last_diagnostics.rerank_inputs > 0 and search.last_diagnostics.rerank_scored == 0
     assert "token 上限" in search.last_diagnostics.reranker_status
     assert "无候选结果" not in search.last_diagnostics.reranker_status
     service._model.max_seq_length = 10000
     service._model.predict = lambda pairs, **kwargs: np.full(len(pairs), .8)
     recovered = search.search(query)
     assert all(hit.reranker_score == pytest.approx(.8) for hit in recovered)
+    assert 0 < search.last_diagnostics.rerank_scored == search.last_diagnostics.rerank_inputs
     assert "已启用" in search.last_diagnostics.reranker_status and service.load_error is None

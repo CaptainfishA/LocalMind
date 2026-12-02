@@ -1,7 +1,12 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
+using System.Text;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("LocalMind")]
+[assembly: AssemblyProduct("LocalMind")]
 
 internal static class LocalMindLauncher
 {
@@ -25,7 +30,17 @@ internal static class LocalMindLauncher
         {
             using (var python = Process.Start(start))
             {
-                error = python.StandardError.ReadToEnd();
+                // OCR and model libraries write to stderr throughout the session.
+                // Drain the pipe continuously, retaining only the tail for crash reports.
+                var tail = new StringBuilder();
+                var buffer = new char[2048];
+                int count;
+                while ((count = python.StandardError.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    tail.Append(buffer, 0, count);
+                    if (tail.Length > 8192) tail.Remove(0, tail.Length - 8192);
+                }
+                error = tail.ToString();
                 python.WaitForExit();
                 if (python.ExitCode == 0)
                     return 0;

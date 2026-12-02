@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import cached_property
+
 import numpy as np
 
 from .embeddings import normalize_vectors
@@ -9,16 +11,19 @@ class LocalVectorIndex:
     def __init__(self, dim: int | None = None) -> None:
         self.dim = dim
         self.ids: list[int] = []
+        self._id_array = np.empty(0, dtype=np.int64)
         self._vectors = np.empty((0, dim or 0), dtype="float32")
-        self._faiss = None
         self._faiss_index = None
         self._positions: dict[int, int] = {}
+
+    @cached_property
+    def _faiss(self):
+        # An empty library, a keyword search or an indexing-only worker never needs the native DLL.
         try:
             import faiss
-
-            self._faiss = faiss
         except Exception:
-            self._faiss = None
+            return None
+        return faiss
 
     @property
     def backend_name(self) -> str:
@@ -42,6 +47,7 @@ class LocalVectorIndex:
 
     def rebuild(self, ids: list[int], vectors: np.ndarray) -> None:
         self.ids = [int(item) for item in ids]
+        self._id_array = np.asarray(self.ids, dtype=np.int64)
         self._positions = {cid: i for i, cid in enumerate(self.ids)}
         if len(vectors) == 0:
             self.dim = self.dim or 0
@@ -76,16 +82,15 @@ class LocalVectorIndex:
             if type(per_target) is not int or per_target <= 0:
                 raise ValueError("per_target must be positive")
             return self._search_diverse(vector, limit, allowed_ids, target_groups, per_target)
-        query = normalize_vectors(vector).astype("float32")
+        query = normalize_vectors(vector)
         if allowed_ids is not None:
-            positions = np.asarray([self._positions[cid] for cid in allowed_ids if cid in self._positions], dtype=np.int64)
-            if not len(positions):
+            ids, scores = self._scoped_scores(query[0], allowed_ids)
+            if not len(ids):
                 return []
-            scores = self._vectors[positions] @ query[0]
             count = min(limit, len(scores))
             top = np.argpartition(-scores, count - 1)[:count]
             top = top[np.argsort(-scores[top])]
-            return [(self.ids[int(positions[i])], float(scores[i])) for i in top]
+            return [(int(ids[i]), float(scores[i])) for i in top]
         if self._faiss_index is not None:
             scores, indexes = self._faiss_index.search(query, min(limit, len(self.ids)))
             return [
@@ -110,17 +115,22 @@ class LocalVectorIndex:
                 break
         return selected
 
+    def _scoped_scores(self, query, allowed_ids):
+        if allowed_ids is None:
+            return self._id_array, self._vectors @ query
+        positions = np.fromiter((self._positions[c] for c in allowed_ids if c in self._positions), dtype=np.intp)
+        # A wide filter makes gathering 512 floats per row more expensive than
+        # a sequential dot product. Only eligible scores reach the ranking step.
+        if len(positions) * 3 >= len(self.ids):
+            scores = (self._vectors @ query)[positions]
+        else:
+            scores = self._vectors[positions] @ query
+        return self._id_array[positions], scores
+
     def _search_diverse(self, vector, limit, allowed_ids, groups, per_target):
         if allowed_ids is not None or self._faiss_index is None:
-            positions = np.asarray(
-                [self._positions[cid] for cid in allowed_ids if cid in self._positions]
-                if allowed_ids is not None else range(len(self.ids)), dtype=np.int64,
-            )
-            if not len(positions):
-                return []
             query = normalize_vectors(vector)
-            scores = self._vectors[positions] @ query[0]
-            ids = np.asarray(self.ids, dtype=np.int64)[positions]
+            ids, scores = self._scoped_scores(query[0], allowed_ids)
             order = np.lexsort((ids, -scores))
             rows = ((int(ids[i]), float(scores[i])) for i in order)
             return self._select_targets(rows, groups, limit, per_target)

@@ -10,7 +10,7 @@ from .config import INDEX_CHUNK_BATCH_SIZE, INDEX_FILE_BATCH_SIZE
 from .db import LocalMindDB
 from .embeddings import EmbeddingService
 from .models import FileRecord, TextChunk
-from .ocr import OcrService
+from .ocr import OcrService, record_ocr_check
 from .parsers import DocumentParser
 from .scanner import build_file_record, hash_file, scan_folder
 from .vector_index import LocalVectorIndex
@@ -181,8 +181,7 @@ class IndexingService:
                     errors=root_errors,
                 )
 
-        self.db.set_setting("ocr_runtime_status", self.ocr_service.readiness_status)
-        self.db.set_setting("ocr_load_error", self.ocr_service.load_error or "")
+        self._remember_ocr_run()
         if self.maintain_vector_index:
             self.rebuild_vector_index()
         return summary
@@ -298,8 +297,7 @@ class IndexingService:
                 summary.errors += 1
                 self._record_file_error(record, exc, progress)
         flush_batch()
-        self.db.set_setting("ocr_runtime_status", self.ocr_service.readiness_status)
-        self.db.set_setting("ocr_load_error", self.ocr_service.load_error or "")
+        self._remember_ocr_run()
         if self.maintain_vector_index and summary.files_indexed:
             self.rebuild_vector_index()
         return summary
@@ -331,6 +329,11 @@ class IndexingService:
         if failures:
             raise failures[0][1]
         return bool(indexed)
+
+    def _remember_ocr_run(self):
+        status = self.ocr_service.readiness_status
+        if status in {"ready", "error"}:
+            record_ocr_check(self.db, self.ocr_service.cache_dir, status, self.ocr_service.load_error)
 
     def _prepare_file(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -10,122 +11,56 @@ from threading import Event
 from pathlib import Path
 
 from .cache_manager import (
+    CACHE_MARKER,
     clear_model_cache,
     format_bytes,
-    model_cache_stats,
     prepare_custom_cache_dir,
     prepare_model_cache_dir,
 )
 from .db import LocalMindDB
-from .embeddings import EmbeddingService
+from .config import QUICK_RERANK_TOP_K, RERANKER_MODEL, selected_reranker
+from .embeddings import EmbeddingService, HashEmbeddingBackend
 from .indexer import IndexingService, ScanSummary
 from .index_notifications import IndexRevisionProbe
 from .models import SearchQuery, SearchResult
 from .monitor import FileChangeMonitor, FileEvent, IncrementalUpdateSummary, apply_file_events
-from .ocr import OcrService
+from .ocr import OcrService, forget_ocr_check, ocr_check_text, record_ocr_check
 from .reranker import RerankerService
 from .runtime import detect_runtime_capabilities, resolve_reranker_runtime
 from .searcher import SearchCancelled, SearchDiagnostics, SearchService
 from .ui_formatting import display_time, plain_tooltip, result_source_label
 
 
-def _import_qt():
-    try:
-        from PySide6.QtCore import QEvent, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
-        from PySide6.QtGui import QCloseEvent, QGuiApplication
-        from PySide6.QtWidgets import (
-            QAbstractItemView,
-            QApplication,
-            QButtonGroup,
-            QCheckBox,
-            QComboBox,
-            QFileDialog,
-            QFrame,
-            QHBoxLayout,
-            QHeaderView,
-            QLabel,
-            QLineEdit,
-            QListWidget,
-            QMainWindow,
-            QMessageBox,
-            QPlainTextEdit,
-            QProgressBar,
-            QPushButton,
-            QScrollArea,
-            QSplitter,
-            QStyle,
-            QTabWidget,
-            QTableWidget,
-            QTableWidgetItem,
-            QTextEdit,
-            QVBoxLayout,
-            QWidget,
-        )
-
-        return locals()
-    except Exception as exc:  # pragma: no cover - UI dependency
-        raise RuntimeError("PySide6 is required to launch the desktop UI. Install dependencies first.") from exc
-
-
-qt = _import_qt()
-QObject = qt["QObject"]
-QEvent = qt["QEvent"]
-Qt = qt["Qt"]
-QThread = qt["QThread"]
-QTimer = qt["QTimer"]
-QMetaObject = qt["QMetaObject"]
-Signal = qt["Signal"]
-Slot = qt["Slot"]
-QCloseEvent = qt["QCloseEvent"]
-QGuiApplication = qt["QGuiApplication"]
-QAbstractItemView = qt["QAbstractItemView"]
-QApplication = qt["QApplication"]
-QButtonGroup = qt["QButtonGroup"]
-QCheckBox = qt["QCheckBox"]
-QComboBox = qt["QComboBox"]
-QFileDialog = qt["QFileDialog"]
-QFrame = qt["QFrame"]
-QHBoxLayout = qt["QHBoxLayout"]
-QHeaderView = qt["QHeaderView"]
-QLabel = qt["QLabel"]
-QLineEdit = qt["QLineEdit"]
-QListWidget = qt["QListWidget"]
-QMainWindow = qt["QMainWindow"]
-QMessageBox = qt["QMessageBox"]
-QPlainTextEdit = qt["QPlainTextEdit"]
-QProgressBar = qt["QProgressBar"]
-QPushButton = qt["QPushButton"]
-QScrollArea = qt["QScrollArea"]
-QSplitter = qt["QSplitter"]
-QStyle = qt["QStyle"]
-QTabWidget = qt["QTabWidget"]
-QTableWidget = qt["QTableWidget"]
-QTableWidgetItem = qt["QTableWidgetItem"]
-QTextEdit = qt["QTextEdit"]
-QVBoxLayout = qt["QVBoxLayout"]
-QWidget = qt["QWidget"]
+from PySide6.QtCore import QEvent, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QTableWidgetItem, QTextEdit, QVBoxLayout
 
 
 from . import __version__
 from .desktop.theme import APP_STYLESHEET
+from .desktop.branding import application_icon, register_windows_app, style_caption
 from .desktop.views import DesktopViews
 from .desktop.widgets import icon, result_icon
 from .desktop.detail_text import context_text, evidence_text
 
 
 class SearchWorker(QObject):
+    download_consent_needed = Signal(object)
+    warmed = Signal()
     finished = Signal(object, object, object)
     failed = Signal(str)
     cancelled = Signal(float)
     topics_finished = Signal(object, object, str)
 
-    def __init__(self, db_path: str, cache_dir: str, reranker_runtime: str, embedding_device: str = "auto") -> None:
+    def __init__(self, db_path: str, cache_dir: str, reranker_runtime: str, embedding_device: str = "auto",
+                 reranker_model: str = RERANKER_MODEL) -> None:
         super().__init__()
         self.db_path = db_path
         self.cache_dir = cache_dir
         self.reranker_runtime = reranker_runtime
         self.embedding_service = EmbeddingService(cache_dir=cache_dir, device=embedding_device)
         self.reranker_service = RerankerService(
+            model_name=selected_reranker(reranker_model),
             cache_dir=cache_dir,
             runtime=reranker_runtime,
             enabled=False,
@@ -148,11 +83,20 @@ class SearchWorker(QObject):
         self.service = None
         self.embedding_service = EmbeddingService(cache_dir=self.cache_dir, device=payload.get("embedding_device", "auto"))
         self.reranker_service = RerankerService(
+            model_name=selected_reranker(payload.get("reranker_model", self.reranker_service.model_name)),
             cache_dir=self.cache_dir,
             runtime=self.reranker_runtime,
             enabled=False,
         )
         self.index_dirty = True
+
+    @Slot(str, str)
+    def configure_reranker(self, model, runtime):
+        self.reranker_runtime = runtime
+        self.reranker_service = RerankerService(model_name=selected_reranker(model), runtime=runtime,
+                                                cache_dir=self.cache_dir, enabled=False)
+        if self.service is not None:
+            self.service.reranker_service = self.reranker_service
 
     @Slot()
     def mark_index_dirty(self) -> None:
@@ -181,6 +125,38 @@ class SearchWorker(QObject):
             data, notice = None, "主题整理未完成，保留原分组；可检查本地模型后重试"
         self.topics_finished.emit(request, data, notice)
 
+    def _service_for(self, mode):
+        if self.db is None:
+            self.db = LocalMindDB(self.db_path)
+        if self.service is None:
+            self.service = SearchService(self.db, retrieval_mode=mode, embedding_service=self.embedding_service,
+                                         reranker_service=self.reranker_service, should_cancel=self.cancel_event.is_set)
+        else:
+            self.service.retrieval_mode = mode
+            if self.index_dirty:
+                self.service.refresh_vector_index(force=False)
+        self.index_dirty = False
+        return self.service
+
+    @Slot(str)
+    def warm(self, mode):
+        try:
+            import jieba
+            jieba.initialize()
+            service = self._service_for(mode)
+            old = self.embedding_service
+            if (mode != "keyword" and service.vector_index.ids and service.indexed_embedding_model == old.model_name
+                    and old.load_source == "not_loaded"):
+                # Don't download or install a fallback during idle time. Normal searches
+                # retain their usual download/retry policy if the local cache is incomplete.
+                local = EmbeddingService(cache_dir=self.cache_dir, device=old.device_request, local_files_only=True)
+                if local.active_model_name == old.model_name:
+                    self.embedding_service = service.embedding_service = local
+        except (sqlite3.Error, OSError, ImportError, SearchCancelled):
+            logging.getLogger(__name__).info("Idle search preparation skipped", exc_info=True)
+        finally:
+            self.warmed.emit()
+
     @Slot(object)
     def process(self, payload: dict[str, object]) -> None:
         started = time.perf_counter()
@@ -192,30 +168,27 @@ class SearchWorker(QObject):
             if mode not in {"hybrid", "semantic", "keyword"}:
                 raise ValueError("无效的检索模式")
             self.reranker_service.enabled = bool(payload["enable_reranker"])
+            quick = bool(payload.get("quick_rank"))
+            if quick and not payload.get("allow_download") and self.reranker_service.runtime.available:
+                if not self.reranker_service.prepare_cached():
+                    if self.cancel_event.is_set():
+                        raise SearchCancelled()
+                    self.download_consent_needed.emit(payload)
+                    return
             refresh_started = time.perf_counter()
             reused_service = self.service is not None
-            if self.db is None:
-                self.db = LocalMindDB(self.db_path)
-            if self.service is None:
-                self.service = SearchService(
-                    self.db,
-                    embedding_service=self.embedding_service,
-                    reranker_service=self.reranker_service,
-                    should_cancel=self.cancel_event.is_set,
-                )
-            elif self.index_dirty:
-                self.service.refresh_vector_index(force=False)
-            if self.index_dirty:
+            dirty = self.index_dirty
+            self._service_for(mode)
+            self.service.rerank_top_k = QUICK_RERANK_TOP_K if quick else None
+            if dirty:
                 refresh_ms = (time.perf_counter() - refresh_started) * 1000
-            self.index_dirty = False
-            self.service.retrieval_mode = mode
             search_started = time.perf_counter()
             results = self.service.search(payload["query"])  # type: ignore[arg-type]
             if self.cancel_event.is_set():
                 raise SearchCancelled()
             search_ms = (time.perf_counter() - search_started) * 1000
             timings = {
-                "total_ms": (time.perf_counter() - started) * 1000,
+                "total_ms": (time.perf_counter() - payload.get("requested_at", started)) * 1000,
                 "search_ms": search_ms,
                 "index_refresh_ms": refresh_ms,
                 "service_reused": reused_service,
@@ -264,10 +237,20 @@ class ScanWorker(QObject):
                 embedding_service=EmbeddingService(cache_dir=self.cache_dir, device=self.embedding_device),
                 ocr_service=OcrService(enabled=self.enable_ocr, cache_dir=self.cache_dir),
             )
+            last_update = 0.0
+
+            def report(text):
+                nonlocal last_update
+                now = time.monotonic()
+                # The scanner may inspect thousands of unchanged files in one second.
+                if now - last_update >= 0.15 or text.startswith("失败"):
+                    last_update = now
+                    self.progress.emit(text)
+
             summary = indexer.scan_and_index(
                 self.folders,
                 include_embeddings=self.enable_embeddings,
-                progress=self.progress.emit,
+                progress=report,
                 should_cancel=self.cancel_event.is_set,
             )
             self.finished.emit(summary)
@@ -337,6 +320,9 @@ class _SearchRequest:
     query: SearchQuery
     mode: str
     reranker: bool
+    reranker_model: str | None = None
+    reranker_runtime: str | None = None
+    quick_rank: bool = False
 
 
 class MainWindow(DesktopViews, QMainWindow):
@@ -344,7 +330,9 @@ class MainWindow(DesktopViews, QMainWindow):
     search_requested = Signal(object)
     topics_requested = Signal(object)
     search_index_dirty = Signal()
+    warm_requested = Signal(str)
     search_configure = Signal(object)
+    reranker_configure = Signal(str, str)
     incremental_requested = Signal(object)
     incremental_configure = Signal(object)
 
@@ -358,6 +346,7 @@ class MainWindow(DesktopViews, QMainWindow):
         self.cache_dir = prepare_model_cache_dir(self.db.get_setting("model_cache_dir"))
         self.db.set_setting("model_cache_dir", str(self.cache_dir))
         self.reranker_runtime = self.db.get_setting("reranker_runtime", "auto") or "auto"
+        self.reranker_model = selected_reranker(self.db.get_setting("reranker_model"))
         self.embedding_device = self.db.get_setting("embedding_device", "auto") or "auto"
         if self.embedding_device not in {"auto", "cuda", "cpu"}:
             self.embedding_device = "auto"
@@ -384,6 +373,8 @@ class MainWindow(DesktopViews, QMainWindow):
         self._last_index_check_revision: int | None = None
         self._index_watch_error = False
         self._closing = False
+        self._warming = False
+        self._quit_after_warm = False
         self.index_revision_probe = IndexRevisionProbe(self.db.db_path)
         self.scan_thread: QThread | None = None
         self.scan_worker: ScanWorker | None = None
@@ -399,15 +390,20 @@ class MainWindow(DesktopViews, QMainWindow):
             str(self.cache_dir),
             self.reranker_runtime,
             self.embedding_device,
+            self.reranker_model,
         )
         self.search_worker.moveToThread(self.search_thread)
         self.search_requested.connect(self.search_worker.process)
+        self.warm_requested.connect(self.search_worker.warm)
+        self.search_worker.warmed.connect(self._warm_finished)
+        self.search_worker.download_consent_needed.connect(self._confirm_quick_download)
         self.topics_requested.connect(self.search_worker.organize_topics)
         self.topics_requested.connect(self._track_topics)
         self.search_worker.topics_finished.connect(self._topics_finished)
         self.search_index_dirty.connect(self.search_worker.mark_index_dirty)
         self.search_index_dirty.connect(self._mark_results_stale)
         self.search_configure.connect(self.search_worker.configure)
+        self.reranker_configure.connect(self.search_worker.configure_reranker)
         self.search_worker.finished.connect(self._search_finished)
         self.search_worker.failed.connect(self._search_failed)
         self.search_worker.cancelled.connect(self._search_cancelled)
@@ -423,7 +419,7 @@ class MainWindow(DesktopViews, QMainWindow):
         self.incremental_thread.start()
 
         self.setWindowTitle(f"LocalMind {__version__}")
-        self.setWindowIcon(icon("scan-search", "#237b63", 32))
+        self.setWindowIcon(application_icon())
         self.resize(1380, 860)
         self.setMinimumSize(980, 650)
         self.setStyleSheet(APP_STYLESHEET)
@@ -437,6 +433,27 @@ class MainWindow(DesktopViews, QMainWindow):
         self.index_watch_timer.start()
         QTimer.singleShot(0, self._startup_reconcile)
 
+    def prepare_idle_search(self):
+        if (self._closing or self._has_search or self._warming or not self.warm_search.isChecked()
+                or not self.db.conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone()):
+            return
+        if self._model_task_running():
+            QTimer.singleShot(1500, self, self.prepare_idle_search)
+            return
+        self._warming = True
+        self.warm_requested.emit(self.db.get_setting("search_retrieval_mode", "hybrid"))
+
+    @Slot()
+    def _warm_finished(self):
+        self._warming = False
+        if self._quit_after_warm:
+            self.close()
+        elif self.search_busy and not self._search_cancel_requested:
+            self.search_status.setText("正在检索与排序…")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        style_caption(self)
 
     def _maybe_show_privacy_notice(self) -> None:
         if self.db.get_setting("privacy_accepted_v02") == "1":
@@ -451,23 +468,26 @@ class MainWindow(DesktopViews, QMainWindow):
 
     def _load_watched_folders(self) -> None:
         for folder in self.db.list_watched_folders():
-            if Path(folder).is_dir():
-                self.folder_list.addItem(folder)
+            self.folder_list.add_path(folder)
 
     def add_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "选择要索引的文件夹")
-        if not folder:
-            return
-        existing = [self.folder_list.item(i).text() for i in range(self.folder_list.count())]
-        if folder not in existing:
-            self.folder_list.addItem(folder)
-            self.db.add_watched_folder(folder)
+        if folder:
+            self.add_folder_paths([folder])
+
+    def add_folder_paths(self, folders: list[str]) -> None:
+        known = {Path(p) for p in self.folder_list.paths()}
+        added = list(dict.fromkeys(Path(p) for p in folders if Path(p) not in known))
+        for folder in added:
+            self.db.add_watched_folder(str(folder))
+            self.folder_list.add_path(str(folder))
+        if added:
             self._sync_monitor()
             self.refresh_stats()
 
     def remove_folder(self) -> None:
         for item in self.folder_list.selectedItems():
-            self.db.remove_watched_folder(item.text())
+            self.db.remove_watched_folder(item.data(Qt.ItemDataRole.UserRole))
             self.folder_list.takeItem(self.folder_list.row(item))
         self._sync_monitor()
         self.refresh_stats()
@@ -636,7 +656,9 @@ class MainWindow(DesktopViews, QMainWindow):
             infer_dates=self.date_mode_filter.currentData(),
         )
         mode = next((mode for mode, button in self.retrieval_buttons.items() if button.isChecked()), "hybrid")
-        return _SearchRequest(query, mode, self.enable_reranker.isChecked())
+        rerank = self.enable_reranker.isChecked()
+        return _SearchRequest(query, mode, rerank, self.reranker_model if rerank else None,
+                              self.reranker_runtime if rerank else None)
 
     def _matching_search_controls(self) -> bool:
         request = self._displayed_request
@@ -644,7 +666,11 @@ class MainWindow(DesktopViews, QMainWindow):
             return False
         # Relative dates are frozen from the accepted search, not recomputed on expansion.
         original_controls = replace(request, query=replace(request.query, modified_after=None, modified_before=None))
-        return self._current_search_request(request.query.limit) == original_controls
+        current = self._current_search_request(request.query.limit)
+        if request.quick_rank:
+            current = replace(current, quick_rank=True, reranker_model=self.reranker_model,
+                              reranker_runtime=self.reranker_runtime)
+        return current == original_controls
 
     def _update_result_controls(self) -> None:
         if hasattr(self, "reset_filters_button"):
@@ -667,7 +693,17 @@ class MainWindow(DesktopViews, QMainWindow):
             reason = "先刷新或核对当前索引状态"
         elif not self._matching_search_controls():
             reason = "查询或筛选已修改，请先搜索"
-        elif next_limit is None:
+        quick = bool(request and request.quick_rank)
+        available = bool(request and not request.reranker and (quick or len(self.results) > 1))
+        self.quick_rank_button.setVisible(available)
+        self.quick_rank_button.setEnabled(available and not reason)
+        caption = "恢复原排序" if quick else "精排一次"
+        self.quick_rank_button.setText(caption)
+        self.quick_rank_button.setAccessibleName(caption)
+        self.quick_rank_button.setIcon(icon("refresh-cw" if quick else "sliders-horizontal"))
+        self.quick_rank_button.setToolTip(reason or ("重新按原查询排序，不使用精排" if quick else
+            f"仅本次使用精排模型比较最多 {QUICK_RERANK_TOP_K} 个候选片段；不更改搜索设置"))
+        if not reason and next_limit is None:
             reason = "已达到本次结果上限 100；不表示所有相关文件都已找到"
         self.expand_results_button.setEnabled(not reason)
         self.expand_results_button.setToolTip(reason or
@@ -680,17 +716,47 @@ class MainWindow(DesktopViews, QMainWindow):
             return
         request = self._displayed_request
         limit = next(value for value in (50, 100) if value > request.query.limit)
-        self._start_search(replace(request, query=replace(request.query, limit=limit)), preserve_selection=True)
+        self._start_search(replace(request, query=replace(request.query, limit=limit)), preserve_selection=True,
+                           remember_controls=False)
 
     def run_search(self) -> None:
         self._start_search(self._current_search_request())
+
+    def toggle_quick_rank(self):
+        self._poll_index_updates()
+        self._update_result_controls()
+        if not self.quick_rank_button.isEnabled():
+            return
+        request = self._displayed_request
+        quick = not request.quick_rank
+        self._start_search(replace(request, quick_rank=quick, reranker_model=self.reranker_model if quick else None,
+                                   reranker_runtime=self.reranker_runtime if quick else None),
+                           preserve_selection=True, remember_controls=False)
+
+    @Slot(object)
+    def _confirm_quick_download(self, payload):
+        def still_current():
+            self._poll_index_updates()
+            return (self.search_busy and not self._search_cancel_requested and not self._results_stale
+                    and not self._index_watch_error and self._search_revision == self._index_revision)
+        asked_at = time.perf_counter()
+        if still_current():
+            answer = QMessageBox.question(self, "本地精排模型未就绪",
+                f"未能从本地加载 {self.reranker_model}。允许连接模型仓库下载或修复后，再比较这次结果吗？\n"
+                "只下载模型，不上传文件或查询。", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            self._search_started_at += time.perf_counter() - asked_at
+            if answer == QMessageBox.StandardButton.Yes and still_current():
+                self.search_requested.emit(dict(payload, allow_download=True, requested_at=self._search_started_at))
+                return
+        self._search_cancelled((time.perf_counter() - self._search_started_at) * 1000)
 
     def refresh_search(self) -> None:
         same_query = self._matching_search_controls()
         limit = self._displayed_request.query.limit if same_query else 20
         self._start_search(self._current_search_request(limit), preserve_selection=same_query)
 
-    def _start_search(self, request: _SearchRequest, *, preserve_selection=False) -> None:
+    def _start_search(self, request: _SearchRequest, *, preserve_selection=False, remember_controls=True) -> None:
         if not request.query.text or self.search_busy:
             return
         if self.chat_panel.busy:
@@ -703,15 +769,16 @@ class MainWindow(DesktopViews, QMainWindow):
         self.search_worker.cancel_event.clear()
         selected = self.selected_result()
         self._preserved_selection = self._result_identity(selected) if preserve_selection and selected else None
-        self.db.set_setting("reranker_enabled", "1" if request.reranker else "0")
         search_query = request.query
-        self.db.set_setting("search_infer_dates", "1" if search_query.infer_dates else "0")
-        if search_query.scope == "chat_files":
-            self.db.set_setting("chat_search_evidence", search_query.evidence)
+        mode = request.mode
+        if remember_controls:
+            self.db.set_setting("reranker_enabled", "1" if request.reranker else "0")
+            self.db.set_setting("search_infer_dates", "1" if search_query.infer_dates else "0")
+            self.db.set_setting("search_retrieval_mode", mode)
+            if search_query.scope == "chat_files":
+                self.db.set_setting("chat_search_evidence", search_query.evidence)
         self.search_button.setEnabled(False)
         self.search_input.setEnabled(False)
-        mode = request.mode
-        self.db.set_setting("search_retrieval_mode", mode)
         self.enable_reranker.setEnabled(False)
         for button in self.retrieval_buttons.values():
             button.setEnabled(False)
@@ -725,11 +792,13 @@ class MainWindow(DesktopViews, QMainWindow):
         self._search_revision = self._index_revision
         self.refresh_results_button.setEnabled(False)
         self._update_result_controls()
-        self.search_status.setText("正在检索与排序…")
+        self.search_status.setText("正在比较候选片段…" if request.quick_rank else
+                                  "正在准备本地搜索模型…" if self._warming else "正在检索与排序…")
         self.header_status.setText("搜索中")
         self.search_requested.emit(
-            {"query": search_query, "enable_reranker": request.reranker, "retrieval_mode": mode,
-             "index_revision": self._search_revision}
+            {"query": search_query, "enable_reranker": request.reranker or request.quick_rank,
+             "quick_rank": request.quick_rank, "retrieval_mode": mode,
+             "index_revision": self._search_revision, "requested_at": self._search_started_at}
         )
 
     def cancel_search(self) -> None:
@@ -766,6 +835,8 @@ class MainWindow(DesktopViews, QMainWindow):
         self._has_search = True
         if self._pending_request is not None:
             request = self._pending_request
+            if request.quick_rank and not diagnostics.rerank_scored:
+                request = replace(request, quick_rank=False, reranker_model=None, reranker_runtime=None)
             self._displayed_request = replace(request, query=replace(
                 request.query, modified_after=diagnostics.modified_after, modified_before=diagnostics.modified_before))
         else:
@@ -857,6 +928,11 @@ class MainWindow(DesktopViews, QMainWindow):
             f"{mode_label}｜候选 {diagnostics.total_candidates} 个｜关键词 {diagnostics.keyword_candidates}｜"
             f"语义 {diagnostics.semantic_candidates}｜精排：{diagnostics.reranker_status}｜{timing_text}"
         )
+        if diagnostics.rerank_budget:
+            diagnostic_summary += (f"｜精排片段 {diagnostics.rerank_scored}/{diagnostics.rerank_inputs}"
+                                   f"（上限 {diagnostics.rerank_budget}）")
+            timing_text += (f"｜精排 {diagnostics.rerank_scored} 段" if diagnostics.rerank_scored else
+                            "｜精排未生效，保留基础排序")
         self.search_status.setToolTip(diagnostic_summary + "\n" + self.search_status.toolTip())
         if diagnostics.identifier:
             timing_text += (f"｜编号完整命中 {diagnostics.identifier_matches} 项" if diagnostics.identifier_matches
@@ -1396,13 +1472,13 @@ class MainWindow(DesktopViews, QMainWindow):
             self.start_scan(automatic=True)
 
     def start_scan(self, *, automatic: bool = False) -> None:
-        folders = [self.folder_list.item(i).text() for i in range(self.folder_list.count())]
+        folders = [folder for folder in self.folder_list.paths() if Path(folder).is_dir()]
         if automatic:
-            folders = [folder for folder in folders if Path(folder).is_dir() and Path(folder).parent != Path(folder)]
+            folders = [folder for folder in folders if Path(folder).parent != Path(folder)]
         if not folders:
             if automatic:
                 return
-            QMessageBox.warning(self, "需要文件夹", "请先添加至少一个文件夹。")
+            QMessageBox.warning(self, "没有可扫描的目录", "请添加文件夹，或接回存放资料的磁盘。")
             return
         if self.scan_thread and self.scan_thread.isRunning():
             return
@@ -1423,9 +1499,12 @@ class MainWindow(DesktopViews, QMainWindow):
         self.db.set_setting("ocr_enabled", "1" if self.enable_ocr.isChecked() else "0")
         self.db.set_setting("embedding_enabled", "1" if self.enable_embedding.isChecked() else "0")
         self.progress_log.clear()
+        self.activity_label.setText("正在检查目录…")
+        self.activity_label.show()
         self.progress_bar.show()
         self.scan_button.setEnabled(False)
         self.cancel_scan_button.setEnabled(True)
+        self.cancel_scan_button.show()
         self.header_status.setText("建立索引中")
         self.monitor_status.setText("扫描期间的文件变化已排队")
         self.scan_thread = QThread()
@@ -1439,7 +1518,7 @@ class MainWindow(DesktopViews, QMainWindow):
         )
         self.scan_worker.moveToThread(self.scan_thread)
         self.scan_thread.started.connect(self.scan_worker.run)
-        self.scan_worker.progress.connect(self.progress_log.appendPlainText)
+        self.scan_worker.progress.connect(self._append_monitor_log)
         self.scan_worker.finished.connect(self._scan_finished)
         self.scan_worker.failed.connect(self._scan_failed)
         self.scan_worker.finished.connect(self.scan_thread.quit)
@@ -1459,15 +1538,16 @@ class MainWindow(DesktopViews, QMainWindow):
     def _scan_cleanup(self) -> None:
         self.scan_thread = None
         self.scan_worker = None
-        self.scan_button.setEnabled(True)
+        self.scan_button.setEnabled(bool(self.folder_list.count()))
         self.cancel_scan_button.setEnabled(False)
+        self.cancel_scan_button.hide()
         self._queue_file_events([])
         self._sync_monitor()
 
     def _scan_finished(self, summary: ScanSummary) -> None:
         self.progress_bar.hide()
         self.header_status.setText("本地模式")
-        self.progress_log.appendPlainText(
+        self._append_monitor_log(
             f"{'已取消' if summary.cancelled else '完成'}：发现 {summary.files_seen}，更新 {summary.files_indexed}，"
             f"跳过 {summary.files_skipped}，移除 {summary.files_removed}，错误 {summary.errors}"
         )
@@ -1475,6 +1555,8 @@ class MainWindow(DesktopViews, QMainWindow):
         self.refresh_stats()
 
     def _scan_failed(self, error: str) -> None:
+        self._append_monitor_log(f"扫描失败：{error}")
+        self.refresh_stats()
         self.progress_bar.hide()
         self.header_status.setText("本地模式")
         self.search_index_dirty.emit()
@@ -1487,7 +1569,7 @@ class MainWindow(DesktopViews, QMainWindow):
     def _sync_monitor(self) -> None:
         if self.scan_thread is not None:
             return
-        folders = [self.folder_list.item(i).text() for i in range(self.folder_list.count())]
+        folders = [folder for folder in self.folder_list.paths() if Path(folder).is_dir()]
         if (self.enable_monitor.isChecked() and self.file_monitor is not None
                 and self.file_monitor.running and self.file_monitor.roots == folders):
             self.monitor_status.setText(f"正在监控 {len(folders)} 个文件夹")
@@ -1495,7 +1577,6 @@ class MainWindow(DesktopViews, QMainWindow):
         if self.file_monitor is not None:
             self.file_monitor.stop()
             self.file_monitor = None
-        folders = [self.folder_list.item(i).text() for i in range(self.folder_list.count())]
         if not self.enable_monitor.isChecked() or not folders:
             self.monitor_status.setText("监控已关闭" if folders else "等待添加文件夹")
             return
@@ -1522,14 +1603,20 @@ class MainWindow(DesktopViews, QMainWindow):
         })
 
     def _append_monitor_log(self, text: str) -> None:
+        prefix, sep, value = text.partition("：")
+        brief = prefix + " · " + Path(value).name if sep and Path(value).is_absolute() else text
+        self.activity_label.setText(brief)
+        self.activity_label.show()
+        self.activity_label.setToolTip(text)
         self.progress_log.appendPlainText(text)
+        self.log_toggle.setEnabled(True)
 
     def _incremental_finished(self, summary: IncrementalUpdateSummary) -> None:
         self.incremental_jobs = max(0, self.incremental_jobs - 1)
         self.incremental_busy = self.incremental_jobs > 0
         self._queue_file_events([])
         if summary.indexed or summary.removed or summary.errors:
-            self.progress_log.appendPlainText(
+            self._append_monitor_log(
                 f"增量完成：更新 {summary.indexed}，移除 {summary.removed}，错误 {summary.errors}"
             )
             if summary.indexed or summary.removed:
@@ -1576,47 +1663,50 @@ class MainWindow(DesktopViews, QMainWindow):
         self.refresh_stats()
 
     def refresh_stats(self) -> None:
+        from .desktop.folders import refresh_jobs
+        refresh_jobs(self)
         stats = self.db.stats()
         self.library_status.setText(f"{stats.files_total:,} 个索引文件")
         self.search_content.setCurrentWidget(self.empty_library if not stats.chunks_total and not self._has_search
                                              else self.search_splitter)
         for key, field in self.metric_labels.items():
             field.setText(f"{getattr(stats, key):,}")
-        mb = stats.db_size_bytes / 1024 / 1024
-        embedding_model = self.db.get_setting("embedding_model", "尚未建立")
+        embedding_model = self.db.get_setting("embedding_model", "尚未建立语义索引")
         embedding_error = self.db.get_setting("embedding_load_error", "")
-        model_state = embedding_model
-        if embedding_error:
-            model_state += "（已降级，详情见扫描记录）"
         self.stats_label.setText(
-            f"已解析 {stats.parsed_files:,} 个文件  ·  待 OCR {stats.ocr_pending:,} 项  ·  {stats.watched_folders} 个监控目录\n"
-            f"索引大小 {mb:.2f} MB  ·  最近扫描 {display_time(stats.last_scan_at) if stats.last_scan_at else '尚未扫描'}\n"
-            f"Embedding：{model_state}  ·  FTS：{self.db.get_setting('fts_tokenizer', 'unknown')}"
+            f"已解析 {stats.parsed_files:,} 个文件  ·  {stats.watched_folders} 个目录  ·  待识别 {stats.ocr_pending:,} 项\n"
+            f"占用 {format_bytes(stats.db_size_bytes)}  ·  最近扫描：{display_time(stats.last_scan_at) if stats.last_scan_at else '尚无记录'}"
         )
-        resolved = resolve_reranker_runtime(self.reranker_runtime, self.runtime_capabilities)
-        self.runtime_status_label.setText(resolved.message)
+        self._show_reranker_state()
         active_device = self.db.get_setting("embedding_device_active", "尚未运行")
         runtime_note = self.db.get_setting("embedding_runtime_note", "")
-        self.embedding_runtime_label.setText(f"最近索引：{active_device}  {runtime_note}")
-        cache = model_cache_stats(self.cache_dir)
-        self.cache_path_input.setText(str(cache.path))
-        self.cache_status_label.setText(f"{cache.files:,} 个文件 · {format_bytes(cache.bytes_total)}")
+        if not stats.vectors_total:
+            note = "尚无语义向量。已有正文可用关键词搜索。" if stats.chunks_total else "尚无语义向量。"
+        elif embedding_model == HashEmbeddingBackend.name:
+            note = "上次建索引用的是字面特征向量。要按大意查找，请准备好语义模型后更新索引。"
+        else:
+            note = f"上次建索引：{embedding_model} · {active_device}"
+        self.embedding_runtime_label.setText(note)
+        self.embedding_runtime_label.setToolTip(plain_tooltip(embedding_error or runtime_note) if embedding_error or runtime_note else "")
+        self.cache_path_input.setText(str(self.cache_dir))
+        if self.cache_usage.path != self.cache_dir:
+            self.cache_usage.reset(self.cache_dir)
+        managed = (self.cache_dir / CACHE_MARKER).is_file()
+        self.clear_cache_button.setEnabled(managed)
+        self.clear_cache_button.setToolTip("清理专用缓存" if managed else "共享目录不由 LocalMind 清理")
         self.cache_path_input.setToolTip("更换位置不会自动迁移旧缓存")
-        ocr_status = self.db.get_setting("ocr_runtime_status", "unchecked")
-        ocr_error = self.db.get_setting("ocr_load_error", "")
-        ocr_messages = {
-            "ready": "PaddleOCR 模型已就绪",
-            "disabled": "OCR 已关闭",
-            "missing": "未安装 PaddleOCR",
-            "unchecked": "PaddleOCR 尚未检查",
-        }
-        self.ocr_runtime_label.setText(
-            ocr_messages.get(ocr_status or "unchecked", f"初始化失败：{ocr_error or '未知错误'}")
-        )
+        self._show_ocr_state()
 
-    def _model_task_running(self) -> bool:
+    def _show_ocr_state(self):
+        if not self.ocr_check_button.isEnabled():
+            return
+        info, error = ocr_check_text(self.db, self.cache_dir, self.enable_ocr.isChecked())
+        self.ocr_runtime_label.setText(info)
+        self.ocr_runtime_label.setToolTip(plain_tooltip(error) if error else "")
+
+    def _model_task_running(self, *, include_warmup=True) -> bool:
         return bool(
-            self.search_busy
+            (include_warmup and self._warming) or self.search_busy
             or bool(self._topic_jobs)
             or (hasattr(self, "chat_panel") and self.chat_panel.busy)
             or self.incremental_busy
@@ -1629,6 +1719,7 @@ class MainWindow(DesktopViews, QMainWindow):
         payload = {
             "cache_dir": str(self.cache_dir),
             "reranker_runtime": self.reranker_runtime,
+            "reranker_model": self.reranker_model,
             "embedding_device": self.embedding_device,
         }
         self.search_configure.emit(payload)
@@ -1655,7 +1746,7 @@ class MainWindow(DesktopViews, QMainWindow):
         if not parent:
             return
         try:
-            self.cache_dir = prepare_custom_cache_dir(parent)
+            self.cache_dir = prepare_custom_cache_dir(parent, database=self.db.db_path)
         except Exception as exc:
             QMessageBox.critical(self, "无法使用缓存目录", str(exc))
             return
@@ -1676,40 +1767,51 @@ class MainWindow(DesktopViews, QMainWindow):
         if self._model_task_running():
             QMessageBox.information(self, "模型正在使用", "请等待当前任务完成后再清理缓存。")
             return
-        stats = model_cache_stats(self.cache_dir)
         answer = QMessageBox.question(
             self,
             "确认清理缓存",
-            f"将清理 {stats.path} 中 {format_bytes(stats.bytes_total)} 的模型与微信附件缓存。\n"
-            "索引数据库、微信原文件和手动关联的文件不会被删除；模型可能需要重新下载，缓存附件下次需重新定位。",
+            f"将清理 {self.cache_dir} 中的模型与微信附件缓存。\n"
+            "缓存目录以外的文件不受影响。这里若有唯一的附件副本，请先另存。模型下次使用时可能需要重新下载。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            removed = clear_model_cache(self.cache_dir)
+            removed = clear_model_cache(self.cache_dir, database=self.db.db_path)
             self._configure_model_workers()
-            self.db.set_setting("ocr_runtime_status", "unchecked")
-            self.db.set_setting("ocr_load_error", "")
+            forget_ocr_check(self.db, self.cache_dir)
+            self.cache_usage.reset(self.cache_dir)
             self.refresh_stats()
-            QMessageBox.information(self, "缓存已清理", f"已释放约 {format_bytes(removed.bytes_total)}。")
+            QMessageBox.information(self, "缓存已清理", f"已清理 {removed.files:,} 个缓存文件。")
         except Exception as exc:
             QMessageBox.critical(self, "缓存清理失败", str(exc))
 
-    def _reranker_runtime_changed(self) -> None:
-        selected = self.reranker_runtime_combo.currentData()
-        if not selected:
-            return
+    def _reranker_choice_changed(self) -> None:
         if self._model_task_running():
-            self.reranker_runtime_combo.blockSignals(True)
-            self.reranker_runtime_combo.setCurrentIndex(self.reranker_runtime_combo.findData(self.reranker_runtime))
-            self.reranker_runtime_combo.blockSignals(False)
-            QMessageBox.information(self, "模型正在使用", "请等待当前任务完成后更换设备。")
+            for combo, value in ((self.reranker_model_combo, self.reranker_model),
+                                 (self.reranker_runtime_combo, self.reranker_runtime)):
+                combo.blockSignals(True)
+                combo.setCurrentIndex(combo.findData(value))
+                combo.blockSignals(False)
+            QMessageBox.information(self, "模型正在使用", "请等当前任务结束后再更换。")
             return
-        self.reranker_runtime = str(selected)
+        self.reranker_model = self.reranker_model_combo.currentData()
+        self.reranker_runtime = self.reranker_runtime_combo.currentData()
+        self.db.set_setting("reranker_model", self.reranker_model)
         self.db.set_setting("reranker_runtime", self.reranker_runtime)
-        if hasattr(self, "cache_path_input"):
-            self._configure_model_workers()
-            self.refresh_stats()
+        self.reranker_configure.emit(self.reranker_model, self.reranker_runtime)
+        self._show_reranker_state()
+        self._update_result_controls()
+
+    def _show_reranker_state(self):
+        resolved = resolve_reranker_runtime(self.reranker_runtime, self.runtime_capabilities)
+        if not resolved.available:
+            state = resolved.message
+        elif self.enable_reranker.isChecked():
+            state = f"下次搜索使用 {resolved.message}"
+        else:
+            state = "当前未开启 · 可在搜索页的「更多筛选」中开启"
+        self.runtime_status_label.setText(state)
 
     def check_ocr_runtime(self) -> None:
         if self._model_task_running():
@@ -1729,12 +1831,11 @@ class MainWindow(DesktopViews, QMainWindow):
         self.ocr_check_thread.start()
 
     def _ocr_check_finished(self, status: str, error: str, seconds: float) -> None:
-        self.db.set_setting("ocr_runtime_status", status)
-        self.db.set_setting("ocr_load_error", error)
+        record_ocr_check(self.db, self.cache_dir, status, error)
         self.ocr_check_button.setEnabled(True)
         self.refresh_stats()
         if status == "ready":
-            self.ocr_runtime_label.setText(f"PaddleOCR 模型已就绪，初始化耗时 {seconds:.1f} 秒")
+            self.ocr_runtime_label.setText(f"{self.ocr_runtime_label.text()}（{seconds:.1f} 秒）")
 
     def _ocr_check_cleanup(self) -> None:
         self.ocr_check_thread = None
@@ -1744,8 +1845,13 @@ class MainWindow(DesktopViews, QMainWindow):
         if self._closing:
             super().closeEvent(event)
             return
-        if self._model_task_running():
+        if self._model_task_running(include_warmup=False):
             QMessageBox.information(self, "任务进行中", "请等待当前搜索或索引任务完成后再退出。")
+            event.ignore()
+            return
+        if self._warming:
+            self._quit_after_warm = True
+            self.hide()
             event.ignore()
             return
         if self.file_monitor is not None:
@@ -1785,7 +1891,20 @@ class MainWindow(DesktopViews, QMainWindow):
 
 
 def main() -> None:
+    from .desktop.onboarding import open_library
+    register_windows_app()
     app = QApplication(sys.argv)
-    window = MainWindow(LocalMindDB())
+    app.setStyle("Fusion")
+    app.setWindowIcon(application_icon())
+    app.setStyleSheet(APP_STYLESHEET)
+    try:
+        db = open_library()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        QMessageBox.critical(None, "无法打开 LocalMind", str(exc))
+        return
+    if db is None:
+        return
+    window = MainWindow(db)
     window.show()
+    QTimer.singleShot(350, window.prepare_idle_search)
     sys.exit(app.exec())

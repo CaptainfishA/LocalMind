@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import tempfile
 import time
@@ -10,6 +11,28 @@ from typing import Any
 from .cache_manager import prepare_model_cache_dir, resolve_model_cache_dir
 from .config import PDF_OCR_PAGE_LIMIT
 from .models import OcrResult, utc_now_iso
+
+
+def _check_key(cache_dir):
+    return "ocr_last_check:" + os.path.normcase(str(resolve_model_cache_dir(cache_dir)))
+
+
+def record_ocr_check(db, cache_dir, status, error=None):
+    # A scan with no OCR input is not a new observation about the model.
+    if status in {"ready", "error", "missing"}:
+        db.set_setting(_check_key(cache_dir), json.dumps([status, error or ""], ensure_ascii=False))
+
+
+def forget_ocr_check(db, cache_dir):
+    db.set_setting(_check_key(cache_dir), "")
+
+
+def ocr_check_text(db, cache_dir, enabled):
+    observation = db.get_setting(_check_key(cache_dir))
+    status, error = json.loads(observation) if observation else ("unchecked", "")
+    info = {"ready": "上次检查通过", "missing": "未安装 PaddleOCR", "error": "上次初始化失败",
+            "unchecked": "当前缓存尚未检查"}.get(status, "尚未检查")
+    return ("扫描时已关闭 · " if not enabled else "") + info, error
 
 
 class OcrService:

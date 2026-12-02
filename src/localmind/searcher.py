@@ -71,6 +71,9 @@ class SearchDiagnostics:
     refinement_encoded: int = 0
     refinement_cache_hits: int = 0
     refinement_improved: int = 0
+    rerank_budget: int = 0
+    rerank_inputs: int = 0
+    rerank_scored: int = 0
 
 
 @dataclass(slots=True)
@@ -117,6 +120,8 @@ class SearchService:
         if retrieval_mode not in {"keyword", "semantic", "hybrid"}:
             raise ValueError(f"Invalid retrieval mode: {retrieval_mode}")
         self.retrieval_mode = retrieval_mode
+        if rerank_top_k is not None and (type(rerank_top_k) is not int or not 1 <= rerank_top_k <= 100):
+            raise ValueError("rerank_top_k must be between 1 and 100")
         self.rerank_top_k = rerank_top_k
         self.enable_clause_semantics = enable_clause_semantics
         self.enable_paragraph_refinement = enable_paragraph_refinement
@@ -170,7 +175,9 @@ class SearchService:
             self._target_groups.clear()
             self._source_ids.clear()
             self._index_revision = revision
-        if force or vector_revision != self._vector_revision:
+        # Keyword queries only need SQLite. Leave the vector revision untouched so
+        # switching back to semantic search still notices intervening vector writes.
+        if self.retrieval_mode != "keyword" and (force or vector_revision != self._vector_revision):
             self.indexed_embedding_model = self._resolve_indexed_model()
             ids, vectors = self.db.load_vectors(model_name=self.indexed_embedding_model)
             self._check_cancelled()
@@ -526,7 +533,8 @@ class SearchService:
                 int(getattr(self.reranker_service, "recommended_top_k", RERANK_TOP_K)),
             )
             if self.rerank_top_k is not None:
-                rerank_limit = max(1, min(self.rerank_top_k, 100))
+                rerank_limit = self.rerank_top_k
+            diagnostics.rerank_budget = rerank_limit
             counts: dict[int, int] = {}
             for item in eligible:
                 fid = int(item["row"]["file_id"])
@@ -542,7 +550,9 @@ class SearchService:
                 if len(rerank_candidates) >= rerank_limit:
                     break
         fusion_at = time.perf_counter()
+        diagnostics.rerank_inputs = len(rerank_candidates)
         reranker_scores = self._rerank(processed, rerank_candidates)
+        diagnostics.rerank_scored = len(reranker_scores)
         self._check_cancelled()
         pair_scores = {
             evidence_key(item): reranker_scores[item["chunk_id"]]

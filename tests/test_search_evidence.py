@@ -22,7 +22,7 @@ def test_separate_chat_and_content_evidence_and_reuse(db, tmp_path):
     attach(db, first, source="甲群", text="普通交付附件", embedding=embed)
     attach(db, second, source="乙群", text="这是星桥计划的讨论材料", embedding=embed)
     service = searcher(db, embed, mode="keyword")
-    vector_index = service.vector_index._faiss_index
+    assert service.vector_index._faiss_index is None
     query = SearchQuery("星桥计划", scope="chat_files", evidence="content")
     results = service.search(query)
     assert [r.file_id for r in results] == [first["id"]]
@@ -36,6 +36,8 @@ def test_separate_chat_and_content_evidence_and_reuse(db, tmp_path):
     service.retrieval_mode = "semantic"
     query.evidence = "content"
     assert all(r.source_type != "chat" for r in service.search(query))
+    vector_index = service.vector_index._faiss_index
+    assert vector_index is not None
     query.evidence = "chat"
     assert all(r.source_type == "chat" for r in service.search(query))
     assert service.vector_index._faiss_index is vector_index

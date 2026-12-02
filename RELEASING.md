@@ -3,7 +3,7 @@
 ## 平时迭代
 
 - 向 `main` 提交变更或发起 Pull Request 时，GitHub Actions 在 Windows x64 上构建 Python 包、校验包元数据并安装 wheel 执行测试。
-- 在 **Actions → Windows CI and Release → Run workflow** 选择 Git 分支，可以按需构建 Windows ZIP。下载运行记录中的 `localmind-release` 工件即可验收。
+- 在 **Actions → Windows CI and Release → Run workflow** 选择分支，可以构建 Windows 安装包和便携 ZIP。下载运行记录中的 `localmind-release` 工件即可验收。
 
 ## 发布一个版本
 
@@ -17,8 +17,8 @@
    git push origin refs/tags/v0.7.0a4
    ```
 
-3. 标签流水线通过后，在 **Releases** 打开自动创建的草稿。草稿附带 Windows x64 ZIP、Python 源码包和 `SHA256SUMS.txt`。Alpha、Beta 和 RC 会标记为预发布。
-4. 下载 ZIP 核对 SHA-256，完整解压并启动 `LocalMind.exe`。确认版本说明、改动和已知限制后，点击 **Publish release**。
+3. 标签流水线通过后，在 **Releases** 打开草稿。草稿附带 Windows x64 安装包、便携 ZIP、Python 源码包和 `SHA256SUMS.txt`。Alpha、Beta 和 RC 会标记为预发布。
+4. 核对 SHA-256，用测试账户安装并走完首次设置，检查开始菜单和卸载后索引是否保留。再解压 ZIP 启动一次。确认后点击 **Publish release**。
 
 核对下载文件时，将下列命令的结果与 `SHA256SUMS.txt` 中对应文件名的记录比较。
 
@@ -36,7 +36,7 @@ Get-FileHash -Algorithm SHA256 .\LocalMind-0.7.0a4-windows-x64.zip
 
 ## 本地构建
 
-在 Windows x64、Python 3.13 环境下执行。Windows ZIP 的启动器使用系统自带的 .NET Framework C# 编译器构建。
+在 Windows x64、Python 3.13 下执行，需要系统自带的 .NET Framework C# 编译器和 Inno Setup 6。若后者不在默认安装位置，在打包命令后加 `--iscc <ISCC.exe 的路径>`。
 
 ```powershell
 python -m pip install build twine

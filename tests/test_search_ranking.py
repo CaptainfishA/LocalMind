@@ -127,15 +127,22 @@ def test_mode_changes_reuse_worker_vector_index_and_validate_mode(tmp_path, monk
     worker.finished.connect(lambda results, diagnostics, timing: reports.append((diagnostics, timing)))
     worker.failed.connect(errors.append)
     try:
+        reads = []
+        load = LocalMindDB.load_vectors
+        def counted_load(self, *args, **kwargs):
+            reads.append(self.db_path)
+            return load(self, *args, **kwargs)
+        monkeypatch.setattr(LocalMindDB, "load_vectors", counted_load)
         worker.process({"query": SearchQuery("检索验证"), "enable_reranker": False, "retrieval_mode": "keyword"})
+        assert not reads
         service = worker.service
-        rebuild = Mock(side_effect=AssertionError("mode switch must not rebuild"))
+        rebuild = Mock(wraps=service.vector_index.rebuild)
         monkeypatch.setattr(service.vector_index, "rebuild", rebuild)
         for mode in ("semantic", "hybrid", "keyword"):
             worker.process({"query": SearchQuery("检索验证"), "enable_reranker": False, "retrieval_mode": mode})
             assert reports[-1][0].retrieval_mode == mode
             assert reports[-1][1]["service_reused"] and worker.service is service
-        assert not errors and rebuild.call_count == 0
+        assert not errors and rebuild.call_count == len(reads) == 1
         worker.process({"query": SearchQuery("test"), "enable_reranker": False, "retrieval_mode": "unknown"})
         assert errors == ["无效的检索模式"]
     finally:

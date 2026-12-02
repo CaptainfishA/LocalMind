@@ -19,7 +19,7 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 65
     outputs:
       commit: ${{ steps.version.outputs.commit }}
     env:
@@ -68,15 +68,28 @@ jobs:
         run: python -m pip check
       - name: Test the installed wheel
         run: python -X faulthandler -m pytest -o pythonpath=
-      - name: Build and smoke-test the Windows ZIP
+      - name: Build the Windows installer and portable ZIP
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        run: python scripts/build_windows.py dist/release
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python scripts/build_windows.py dist/release
+      - name: Install, launch and uninstall on a clean profile
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -LiteralPath dist/release -Filter '*-Setup-x64.exe'
+          ./scripts/verify_windows_install.ps1 -Installer $setup.FullName
       - name: Store release assets
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: localmind-release
           path: |
+            dist/release/LocalMind-*-Setup-x64.exe
             dist/release/LocalMind-*-windows-x64.zip
             dist/release/*.tar.gz
             dist/release/SHA256SUMS.txt
@@ -116,7 +129,7 @@ jobs:
           cd release
           sha256sum --check --strict SHA256SUMS.txt
           version="${tag#v}"
-          assets=("LocalMind-${version}-windows-x64.zip" "localmind_demo-${version}.tar.gz" "SHA256SUMS.txt")
+          assets=("LocalMind-${version}-Setup-x64.exe" "LocalMind-${version}-windows-x64.zip" "localmind_demo-${version}.tar.gz" "SHA256SUMS.txt")
           for asset in "${assets[@]}"; do
             [[ -s "$asset" ]]
           done
@@ -135,7 +148,7 @@ jobs:
                 flags+=(--prerelease)
               fi
               gh release create "$tag" --verify-tag --draft --title "LocalMind $tag" \
-                --notes "Windows x64：完整解压 ZIP 后双击 LocalMind.exe。首次使用语义搜索或 OCR 时可能需要下载模型。" \
+                --notes "Windows x64：下载安装包即可开始。新用户首次打开时可选择索引目录与模型设置；也提供便携 ZIP。" \
                 --generate-notes "${flags[@]}"
               ;;
             *)

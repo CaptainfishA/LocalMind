@@ -109,6 +109,7 @@ class LocalMindDB:
             CREATE INDEX IF NOT EXISTS idx_files_path_chat ON files(path COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS idx_files_modified ON files(modified_at);
             CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
+            CREATE INDEX IF NOT EXISTS idx_scan_jobs_root_id ON scan_jobs(root_path, id DESC);
             """
         )
         if "text_index_version" not in {row[1] for row in self.conn.execute("PRAGMA table_info(files)")}:
@@ -858,7 +859,13 @@ class LocalMindDB:
         last_scan = self.conn.execute(
             "SELECT finished_at FROM scan_jobs ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        db_size = self.db_path.stat().st_size if self.db_path.exists() else 0
+        # Newly indexed pages can live entirely in the WAL until a checkpoint.
+        db_size = 0
+        for path in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
+            try:
+                db_size += path.stat().st_size
+            except FileNotFoundError:
+                continue
         return IndexStats(
             files_total=int(files_total),
             chunks_total=int(chunks_total),

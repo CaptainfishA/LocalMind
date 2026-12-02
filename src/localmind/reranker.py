@@ -59,6 +59,20 @@ class RerankerService:
     def runtime_status(self) -> str:
         return self.runtime.message
 
+    def prepare_cached(self) -> bool:
+        """A one-off search tries local weights before asking permission to download."""
+        if self._model is not None:
+            return True
+        previous = self.local_files_only
+        self.local_files_only = True
+        self._load_attempted = False
+        try:
+            return self._ensure_model()
+        finally:
+            self.local_files_only = previous
+            if self._model is None:
+                self._load_attempted = False
+
     def rerank(self, query: str, passages: list[str]) -> list[float] | None:
         if not passages or not self._ensure_model():
             return None

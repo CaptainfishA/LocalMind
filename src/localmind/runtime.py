@@ -121,5 +121,5 @@ def resolve_reranker_runtime(
         device="cpu",
         provider=None,
         available=caps.torch_available,
-        message="PyTorch CPU（精排默认关闭）" if caps.torch_available else "未安装 PyTorch",
+        message="PyTorch CPU" if caps.torch_available else "未安装 PyTorch",
     )

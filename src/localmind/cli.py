@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 
 from .db import LocalMindDB
+from .config import RERANKER_MODELS, selected_reranker
 from .embeddings import EmbeddingService
 from .indexer import IndexingService
 from .ocr import OcrService
@@ -28,6 +29,7 @@ def main() -> None:
     search.add_argument("--sender")
     search.add_argument("--evidence", choices=["all", "content", "chat"], default="all")
     search.add_argument("--mode", choices=["hybrid", "keyword", "semantic"], default="hybrid")
+    search.add_argument("--reranker-model", choices=tuple(RERANKER_MODELS), help="Model choice for this search (use with --rerank)")
     search.add_argument("--after", help="Inclusive ISO date/time lower bound")
     search.add_argument("--before", help="Exclusive ISO date/time upper bound")
     search.add_argument("--no-date-inference", action="store_true", help="Treat time words as content, not date filters")
@@ -75,6 +77,7 @@ def main() -> None:
                 db,
                 embedding_service=EmbeddingService(cache_dir=cache_dir, device=db.get_setting("embedding_device", "auto") or "auto"),
                 reranker_service=RerankerService(
+                    model_name=args.reranker_model or selected_reranker(db.get_setting("reranker_model")),
                     enabled=enable_reranker,
                     cache_dir=cache_dir,
                     runtime=db.get_setting("reranker_runtime", "auto") or "auto",

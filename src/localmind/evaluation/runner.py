@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import __version__
+from ..config import RERANKER_MODEL
 from ..db import LocalMindDB
 from ..embeddings import EmbeddingService
 from ..indexer import IndexingService
@@ -22,7 +23,8 @@ from .metrics import mean_metrics, no_answer_metrics, ranking_metrics
 
 def run_evaluation(dataset: str | Path, output: str | Path, *, split: str = "test",
                    mode: str = "hybrid", device: str = "auto", rerank: bool = False,
-                   reranker_runtime: str = "auto", rerank_top_k: int = 30,
+                   reranker_runtime: str = "auto", rerank_top_k: int | None = None, reranker_model: str = RERANKER_MODEL,
+                   reranker_cache_dir: str | None = None,
                    force_hash: bool = False, cache_dir: str | None = None,
                    local_files_only: bool = True, enable_ocr: bool = False) -> dict:
     if split not in {"dev", "test"}:
@@ -38,7 +40,8 @@ def run_evaluation(dataset: str | Path, output: str | Path, *, split: str = "tes
     root = new_directory(output_path)
     embedding = EmbeddingService(device=device, force_hash=force_hash, cache_dir=cache_dir,
                                  local_files_only=local_files_only)
-    reranker = RerankerService(enabled=rerank, cache_dir=cache_dir, runtime=reranker_runtime,
+    reranker = RerankerService(enabled=rerank, cache_dir=reranker_cache_dir or cache_dir, runtime=reranker_runtime,
+                              model_name=reranker_model,
                               local_files_only=local_files_only)
     db = LocalMindDB(root / "index.sqlite3")
     rows = []
@@ -91,6 +94,9 @@ def run_evaluation(dataset: str | Path, output: str | Path, *, split: str = "tes
                          "answerability": answerability,
                          "no_answer_metrics": no_answer_metrics(ranked) if not positives else {},
                          "metrics": metrics, "latency_ms": latency,
+                         "rerank_budget": service.last_diagnostics.rerank_budget,
+                         "rerank_inputs": service.last_diagnostics.rerank_inputs,
+                         "rerank_scored": service.last_diagnostics.rerank_scored,
                          "timings_ms": service.last_diagnostics.timings_ms,
                          "ranked": [{"file_id": db_ids[r.file_id], "score": r.score,
                                      "relevance": judgments.get(db_ids[r.file_id]),
@@ -127,7 +133,8 @@ def run_evaluation(dataset: str | Path, output: str | Path, *, split: str = "tes
                               "embedding_model": embedding.active_model_name if semantic else "disabled",
                               "reranker": reranker.model_name if rerank else "disabled",
                               "reranker_runtime": reranker.runtime.name if rerank else "disabled",
-                              "rerank_top_k": rerank_top_k, "local_files_only": local_files_only},
+                              "rerank_top_k": service.last_diagnostics.rerank_budget,
+                              "rerank_top_k_requested": rerank_top_k, "local_files_only": local_files_only},
             "environment": {"python": platform.python_version(), "platform": platform.platform(), "packages": packages},
             "source_sha256": {str(path.relative_to(Path(__file__).parent.parent)): file_hash(path)
                               for path in sorted(Path(__file__).parent.parent.rglob("*.py"))},

@@ -72,6 +72,7 @@ class EmbeddingService:
         self.load_source = "not_loaded"
         self.load_seconds = 0.0
         self.force_hash = force_hash
+        self._last_query_batch = None
 
     @property
     def active_model_name(self) -> str:
@@ -94,8 +95,16 @@ class EmbeddingService:
 
     def encode_queries(self, texts: list[str]) -> np.ndarray:
         backend = self._ensure_backend()
+        # Filtering and expanding the same search changes its candidates, not its
+        # query vectors. Keep just the last short batch; never retain query text.
+        keys = tuple(hashlib.sha256(t.encode("utf-8")).digest() for t in texts) if 0 < len(texts) <= 8 else ()
+        cached = self._last_query_batch
+        if keys and cached and cached[0] is backend and cached[1:3] == (self.device, keys):
+            return cached[3].copy()
         result = backend.encode(texts, is_query=True)  # type: ignore[attr-defined]
         self._sync_runtime(backend)
+        if keys and result.ndim == 2 and len(result) == len(keys) and np.isfinite(result).all():
+            self._last_query_batch = (backend, self.device, keys, result.copy())
         return result
 
     def _sync_runtime(self, backend: object) -> None:
