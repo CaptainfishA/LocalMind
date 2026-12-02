@@ -9,6 +9,9 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..config import RERANKER_MODELS
+from ..runtime import resolve_reranker_runtime
+from .cache_usage import CacheUsage
 from .interactions import DesktopInteractions
 from .detail_text import ReadableText
 from .file_preview import FilePreview
@@ -30,7 +33,8 @@ class DesktopViews(DesktopInteractions):
         nav.setSpacing(6)
         brand_row = QHBoxLayout()
         mark = label("", "brandMark")
-        mark.setPixmap(icon("scan-search", "#ffffff", 23).pixmap(23, 23))
+        from .branding import application_icon
+        mark.setPixmap(application_icon().pixmap(34, 34))
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(34, 34)
         self.brand_label = label("LocalMind", "brand")
@@ -43,7 +47,7 @@ class DesktopViews(DesktopInteractions):
         self.nav_group = QButtonGroup(self)
         self.nav_buttons = []
         self.page_names = ["搜索", "微信资料", "本地文件", "索引与模型", "隐私与数据"]
-        self.page_contexts = ["资料库", "导入与同步", "索引目录", "运行状态", "本地存储"]
+        self.page_contexts = ["资料库", "导入与同步", "", "运行状态", "本地存储"]
         for index, (name, glyph) in enumerate(zip(self.page_names, ["search", "message-circle", "folder", "activity", "shield-check"])):
             if index == 3:
                 nav.addStretch(1)
@@ -226,6 +230,9 @@ class DesktopViews(DesktopInteractions):
         self.search_time_status = label("", wrap=True)
         self.search_time_status.hide()
         status_row.addWidget(self.search_time_status)
+        self.quick_rank_button = button("精排一次", "sliders-horizontal", self.toggle_quick_rank)
+        self.quick_rank_button.hide()
+        status_row.addWidget(self.quick_rank_button)
         status_row.addWidget(self.diagnostics_button)
         layout.addLayout(status_row)
         self.result_notice = QFrame()
@@ -440,52 +447,8 @@ class DesktopViews(DesktopInteractions):
         return value
 
     def _build_folder_tab(self):
-        tab, layout = page_layout()
-        heading = QHBoxLayout()
-        heading.addWidget(label("我的文件夹", "sectionTitle"), 1)
-        heading.addWidget(button("添加文件夹", "plus", self.add_folder))
-        self.scan_button = button("更新索引", "refresh-cw", self.start_scan, primary=True)
-        heading.addWidget(self.scan_button)
-        self.cancel_scan_button = button("取消扫描", "x", self.cancel_scan, compact=True,
-                                         tip="取消扫描（当前文件或向量批次结束后生效）")
-        self.cancel_scan_button.setEnabled(False)
-        heading.addWidget(self.cancel_scan_button)
-        layout.addLayout(heading)
-        self.folder_list = QListWidget()
-        self.folder_list.setSpacing(4)
-        self.folder_list.setStyleSheet("QListWidget::item { min-height: 44px; border-bottom: 1px solid #edf1ee; }")
-        layout.addWidget(self.folder_list, 1)
-        remove_row = QHBoxLayout()
-        remove_row.addWidget(button("移除所选目录", "trash-2", self.remove_folder))
-        remove_row.addStretch(1)
-        self.monitor_status = label("监控尚未启动")
-        remove_row.addWidget(self.monitor_status)
-        layout.addLayout(remove_row)
-        layout.addWidget(divider())
-        section(layout, "索引选项")
-        options = QHBoxLayout()
-        self.enable_ocr = QCheckBox("OCR 文字识别")
-        self.enable_embedding = QCheckBox("语义索引")
-        self.enable_monitor = QCheckBox("实时监控")
-        for field, key in [(self.enable_ocr, "ocr_enabled"), (self.enable_embedding, "embedding_enabled"), (self.enable_monitor, "monitor_enabled")]:
-            field.setChecked(self.db.get_setting(key, "1") == "1")
-            options.addWidget(field)
-        self.enable_monitor.toggled.connect(self._monitor_toggled)
-        options.addStretch(1)
-        self.startup_scan = QCheckBox("启动时更新索引")
-        self.startup_scan.setChecked(self.db.get_setting("startup_scan", "1") == "1")
-        self.startup_scan.toggled.connect(lambda checked: self.db.set_setting("startup_scan", "1" if checked else "0"))
-        options.addWidget(self.startup_scan)
-        layout.addLayout(options)
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.hide()
-        layout.addWidget(self.progress_bar)
-        section(layout, "最近任务")
-        self.progress_log = self._text_preview("暂无扫描记录")
-        self.progress_log.setMaximumHeight(140)
-        layout.addWidget(self.progress_log)
-        self.tabs.addWidget(tab)
+        from .folders import build_folder_page
+        build_folder_page(self)
 
     def _build_status_tab(self):
         tab, layout = page_layout()
@@ -516,25 +479,48 @@ class DesktopViews(DesktopInteractions):
         form.setHorizontalSpacing(24)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.reranker_model_combo = QComboBox()
+        self.reranker_model_combo.setAccessibleName("精排模型")
+        for model_id, title in RERANKER_MODELS.items():
+            self.reranker_model_combo.addItem(title, model_id)
+        self.reranker_model_combo.setCurrentIndex(self.reranker_model_combo.findData(self.reranker_model))
+        self.reranker_model_combo.setToolTip("搜索时开启 AI 精排才会加载。首次使用可能需要下载，不用重建索引。")
         self.reranker_runtime_combo = QComboBox()
+        self.reranker_runtime_combo.setAccessibleName("精排设备")
         for title, value in [("自动选择", "auto"), ("NVIDIA CUDA", "cuda"), ("ONNX Runtime", "onnx"), ("PyTorch CPU", "cpu")]:
             self.reranker_runtime_combo.addItem(title, value)
+            if value != "auto":
+                item = self.reranker_runtime_combo.model().item(self.reranker_runtime_combo.count() - 1)
+                resolved = resolve_reranker_runtime(value, self.runtime_capabilities)
+                item.setEnabled(resolved.available)
+                item.setToolTip(resolved.message)
         self.reranker_runtime_combo.setCurrentIndex(max(0, self.reranker_runtime_combo.findData(self.reranker_runtime)))
-        self.reranker_runtime_combo.currentIndexChanged.connect(self._reranker_runtime_changed)
+        self.reranker_runtime_combo.currentIndexChanged.connect(self._reranker_choice_changed)
+        self.reranker_model_combo.currentIndexChanged.connect(self._reranker_choice_changed)
         self.runtime_status_label = label("", wrap=True)
-        form.addRow("AI 精排", self.reranker_runtime_combo)
+        self.enable_reranker.toggled.connect(self._show_reranker_state)
+        rank_row = QHBoxLayout()
+        rank_row.addWidget(self.reranker_model_combo, 3)
+        rank_row.addWidget(self.reranker_runtime_combo, 2)
+        form.addRow("结果精排", rank_row)
         form.addRow("", self.runtime_status_label)
         self.embedding_device_combo = QComboBox()
         for title, value in [("自动选择", "auto"), ("NVIDIA CUDA", "cuda"), ("PyTorch CPU", "cpu")]:
             self.embedding_device_combo.addItem(title, value)
+        self.embedding_device_combo.model().item(1).setEnabled(self.runtime_capabilities.cuda_available)
         self.embedding_device_combo.setCurrentIndex(self.embedding_device_combo.findData(self.embedding_device))
         self.embedding_device_combo.currentIndexChanged.connect(self._embedding_device_changed)
         self.embedding_runtime_label = label("", wrap=True)
         form.addRow("语义向量", self.embedding_device_combo)
+        self.warm_search = QCheckBox("启动后预热已缓存的搜索模型")
+        self.warm_search.setChecked(self.db.get_setting("search_warmup", "1") == "1")
+        self.warm_search.toggled.connect(lambda on: self.db.set_setting("search_warmup", str(int(on))))
+        form.addRow("", self.warm_search)
         form.addRow("", self.embedding_runtime_label)
         ocr_row = QHBoxLayout()
         self.ocr_runtime_label = label("", wrap=True)
         self.ocr_check_button = button("检查 OCR", "refresh-cw", self.check_ocr_runtime)
+        self.enable_ocr.toggled.connect(self._show_ocr_state)
         ocr_row.addWidget(self.ocr_runtime_label, 1)
         ocr_row.addWidget(self.ocr_check_button)
         form.addRow("文字识别", ocr_row)
@@ -548,11 +534,13 @@ class DesktopViews(DesktopInteractions):
         cache_row.addWidget(button("选择缓存位置", "folder", self.choose_cache_location, compact=True))
         cache_row.addWidget(button("恢复默认位置", "refresh-cw", self.restore_default_cache_location, compact=True))
         layout.addLayout(cache_row)
-        self.cache_status_label = label("", wrap=True)
-        layout.addWidget(self.cache_status_label)
-        clear = button("清理缓存", "trash-2", self.clear_cache)
-        clear.setObjectName("dangerButton")
-        layout.addWidget(clear, 0, Qt.AlignmentFlag.AlignLeft)
+        actions = QHBoxLayout()
+        self.cache_usage = CacheUsage()
+        actions.addWidget(self.cache_usage, 1)
+        self.clear_cache_button = button("清理缓存", "trash-2", self.clear_cache)
+        self.clear_cache_button.setObjectName("dangerButton")
+        actions.addWidget(self.clear_cache_button)
+        layout.addLayout(actions)
         layout.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -571,6 +559,11 @@ class DesktopViews(DesktopInteractions):
             layout.addWidget(divider())
             layout.addWidget(label(title, "sectionTitle"))
             layout.addWidget(label(content, wrap=True))
+            if title == "本机索引":
+                location = QLineEdit(str(self.db.db_path))
+                location.setReadOnly(True)
+                location.setAccessibleName("当前索引文件")
+                layout.addWidget(location)
         layout.addStretch(1)
         layout.addWidget(divider())
         section(layout, "移除索引数据")

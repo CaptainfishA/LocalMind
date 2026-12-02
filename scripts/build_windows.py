@@ -1,6 +1,7 @@
-"""Build the Windows x64 release ZIP from the verified Python distributions."""
+"""Build the installer and portable ZIP from the same smoke-tested Windows runtime."""
 
 import argparse
+from email import message_from_bytes
 import hashlib
 import os
 from pathlib import Path
@@ -35,7 +36,55 @@ def long_windows_path(path: Path) -> Path:
     return Path("\\\\?\\" + value)
 
 
-def build_windows_zip(wheel: Path, output: Path) -> None:
+def reuse_runtime(archive, expected, staging, wheel):
+    """Offline rebuilds may reuse dependencies, never an old LocalMind package."""
+    if not expected or sha256(archive) != expected:
+        raise ValueError("Runtime ZIP failed SHA-256 verification.")
+    prefix = "LocalMind/runtime/"
+    packages = prefix + "Lib/site-packages/"
+    with ZipFile(archive) as source, ZipFile(wheel) as app:
+        def requirements(z, pattern):
+            meta, = [name for name in z.namelist() if name.startswith(pattern) and name.endswith(".dist-info/METADATA")]
+            return sorted(message_from_bytes(z.read(meta)).get_all("Requires-Dist", []))
+        if requirements(source, packages + "localmind_demo-") != requirements(app, "localmind_demo-"):
+            raise ValueError("Dependencies changed; build a fresh runtime.")
+        for member in source.infolist():
+            name = member.filename
+            if not name.startswith(prefix) or name.startswith((packages + "localmind/", packages + "localmind_demo-")):
+                continue
+            if "\\" in name or ":" in name or ".." in name.split("/"):
+                raise ValueError("Invalid path in runtime archive.")
+            source.extract(member, staging)
+        app.extractall(staging / packages)
+
+
+def install_dependencies(staging, ordinary_staging, runtime, wheel):
+    archive = staging / "python.zip"
+    url = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
+    print(f"Downloading the CPython {PYTHON_VERSION} Windows runtime", flush=True)
+    with urllib.request.urlopen(url, timeout=120) as response, archive.open("wb") as stream:
+        shutil.copyfileobj(response, stream)
+    if sha256(archive) != PYTHON_SHA256:
+        raise SystemExit("CPython download failed SHA-256 verification.")
+    with ZipFile(archive) as python_zip:
+        python_zip.extractall(runtime)
+
+    site_packages = runtime / "Lib/site-packages"
+    (runtime / "python313._pth").write_text(
+        "python313.zip\n.\nLib\nLib/site-packages\nimport site\n", encoding="ascii"
+    )
+    subprocess.run(
+        [
+            sys.executable, "-m", "pip", "install", "--no-compile", "--target",
+            str(ordinary_staging / "packages"), str(wheel),
+        ],
+        check=True,
+    )
+    site_packages.parent.mkdir(exist_ok=True)
+    (staging / "packages").rename(site_packages)
+
+
+def build_windows_zip(wheel: Path, output: Path, version, iscc, runtime_zip=None, runtime_sha=None) -> Path:
     if sysconfig.get_platform() != "win-amd64" or sys.version_info[:2] != (3, 13):
         raise SystemExit("Building this release requires 64-bit Windows and Python 3.13.")
 
@@ -51,29 +100,16 @@ def build_windows_zip(wheel: Path, output: Path) -> None:
         ordinary_staging = temp_parent / staging.name
         package = staging / "LocalMind"
         runtime = package / "runtime"
-        archive = staging / "python.zip"
-        url = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
-        print(f"Downloading the CPython {PYTHON_VERSION} Windows runtime", flush=True)
-        with urllib.request.urlopen(url, timeout=120) as response, archive.open("wb") as stream:
-            shutil.copyfileobj(response, stream)
-        if sha256(archive) != PYTHON_SHA256:
-            raise SystemExit("CPython download failed SHA-256 verification.")
-        with ZipFile(archive) as python_zip:
-            python_zip.extractall(runtime)
-
+        if runtime_zip:
+            reuse_runtime(runtime_zip, runtime_sha, staging, wheel)
+        else:
+            install_dependencies(staging, ordinary_staging, runtime, wheel)
         site_packages = runtime / "Lib/site-packages"
-        (runtime / "python313._pth").write_text(
-            "python313.zip\n.\nLib\nLib/site-packages\nimport site\n", encoding="ascii"
-        )
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install", "--no-compile", "--target",
-                str(ordinary_staging / "packages"), str(wheel),
-            ],
-            check=True,
-        )
-        site_packages.parent.mkdir(exist_ok=True)
-        (staging / "packages").rename(site_packages)
+        # QML ships C++ linker inputs for developers. Widgets doesn't load them;
+        # some of their nested paths also exceed Win32's installer rename limit.
+        for obj in (site_packages / "PySide6/qml").rglob("*.obj"):
+            obj.unlink()
+        logo_file = ROOT / "src/localmind/desktop/assets/localmind.ico"
         shutil.copy2(ROOT / "LICENSE", package / "LICENSE")
         shutil.copy2(ROOT / "README.md", package / "README.md")
         logo = Path("docs/assets/localmind-logo.png")
@@ -86,7 +122,7 @@ def build_windows_zip(wheel: Path, output: Path) -> None:
         subprocess.run(
             [
                 str(compiler), "/nologo", "/utf8output", "/target:winexe", "/platform:x64",
-                "/reference:System.Windows.Forms.dll", f"/out:{launcher}",
+                "/reference:System.Windows.Forms.dll", f"/win32icon:{logo_file}", f"/out:{launcher}",
                 str(ROOT / "scripts/LocalMindLauncher.cs"),
             ],
             check=True,
@@ -120,11 +156,24 @@ def build_windows_zip(wheel: Path, output: Path) -> None:
             if temporary_zip.stat().st_size >= GITHUB_ASSET_LIMIT:
                 raise SystemExit("The Windows ZIP exceeds the GitHub Release asset size limit.")
             temporary_zip.replace(output)
+        with ZipFile(output) as zipped:
+            longest = max(len(name.removeprefix("LocalMind/")) for name in zipped.namelist())
+        subprocess.run([str(iscc), "/Qp", f"/DAppVersion={version}", f"/DMaxRoot={250-longest}", f"/DLogo={logo_file}",
+                        f"/DPackage={ordinary_staging / 'LocalMind'}", f"/DOutput={output.parent}",
+                        str(ROOT / "scripts/localmind.iss")], check=True)
+        installer = output.parent / f"LocalMind-{version}-Setup-x64.exe"
+        if not installer.is_file() or installer.stat().st_size >= GITHUB_ASSET_LIMIT:
+            raise ValueError("Missing or oversized setup executable.")
+        return installer
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dist", type=Path, help="Directory containing the wheel and source distribution")
+    parser.add_argument("--iscc", default=shutil.which("ISCC.exe") or
+                        str(Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe"))
+    parser.add_argument("--runtime-zip", type=Path, help="Reuse the dependencies from a trusted previous portable release")
+    parser.add_argument("--runtime-sha256", help="Verified SHA-256 of that release (required with --runtime-zip)")
     args = parser.parse_args()
     dist = args.dist.resolve()
     with (ROOT / "pyproject.toml").open("rb") as stream:
@@ -135,9 +184,11 @@ def main() -> None:
     if not wheel.is_file() or not source.is_file():
         parser.error(f"Run python -m build --outdir {dist} before packaging Windows.")
 
-    build_windows_zip(wheel, output)
+    if not Path(args.iscc).is_file():
+        parser.error("Install Inno Setup 6 or pass --iscc with the path to ISCC.exe.")
+    installer = build_windows_zip(wheel, output, version, Path(args.iscc).resolve(), args.runtime_zip, args.runtime_sha256)
     (dist / "SHA256SUMS.txt").write_text(
-        "".join(f"{sha256(path)}  {path.name}\n" for path in (output, source)),
+        "".join(f"{sha256(path)}  {path.name}\n" for path in (installer, output, source)),
         encoding="ascii",
         newline="\n",
     )

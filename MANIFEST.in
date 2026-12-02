@@ -2,8 +2,16 @@ include environment.yml requirements.txt RELEASING.md
 include docs/assets/localmind-logo.png docs/assets/search-preview.png docs/assets/wechat-import.png
 include docs/releases/0.7.0a4.md
 include docs/releases/0.7.0a5.md
+include docs/releases/0.7.0a6.md
+include docs/releases/0.7.0a7.md
+include docs/releases/0.7.0a8.md
+include docs/releases/0.7.0a9.md
+include docs/releases/0.7.0a10.md
 include .github/workflows/windows.yml
 include scripts/build_windows.py scripts/smoke_windows.py scripts/LocalMindLauncher.cs
+include scripts/localmind.iss scripts/verify_windows_install.ps1
+include benchmarks/cold_desktop_search.py
+include benchmarks/scoped_vector_search.py
 include benchmarks/chat_context_probe_support.py benchmarks/rerank_evidence_variants.py benchmarks/preview_desktop.py
 include benchmarks/verify_retrieval_live.py benchmarks/verify_weflow_live.py benchmarks/verify_wuuud_export.py
 recursive-include tests *.py

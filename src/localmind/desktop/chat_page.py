@@ -125,7 +125,7 @@ def build_chat_page(self, host):
     self.accounts = QComboBox()
     self.accounts.addItem("当前账号（自动）", None)
     self.accounts.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-    self.accounts.setMinimumWidth(180)
+    self.accounts.setMinimumWidth(194)
     self.accounts.setMaximumWidth(230)
     connection = QHBoxLayout()
     connection.addWidget(QLabel("访问凭证"))

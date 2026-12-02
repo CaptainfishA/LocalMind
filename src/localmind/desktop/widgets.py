@@ -112,14 +112,15 @@ class ResultDelegate(QStyledItemDelegate):
         box.adjust(36, 0, 0, 0)
         painter.setPen(QColor("#273c31"))
         font = QFont(option.font)
+        font.setPixelSize(15)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         painter.drawText(QRect(box.x(), box.y() + 13, box.width(), 23), Qt.AlignmentFlag.AlignVCenter,
                          painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, box.width()))
         subtitle = index.data(Qt.ItemDataRole.UserRole) or ""
-        painter.setPen(QColor("#89928d"))
+        painter.setPen(QColor("#5c7067"))
         font.setWeight(QFont.Weight.Normal)
-        font.setPointSizeF(max(8, option.font.pointSizeF() - 1))
+        font.setPixelSize(13)
         painter.setFont(font)
         painter.drawText(QRect(box.x(), box.y() + 38, box.width(), 20), Qt.AlignmentFlag.AlignVCenter,
                          painter.fontMetrics().elidedText(str(subtitle), Qt.TextElideMode.ElideRight, box.width()))
@@ -167,7 +168,7 @@ class TimestampDelegate(QStyledItemDelegate):
         painter.save()
         painter.setPen(QColor("#697e71"))
         font = QFont(option.font)
-        font.setPointSizeF(max(8, font.pointSizeF() - 1))
+        font.setPixelSize(13)
         painter.setFont(font)
         rect = option.rect.adjusted(10, 0, -6, 0)
         painter.drawText(QRect(rect.x(), rect.y() + 14, rect.width(), 22), Qt.AlignmentFlag.AlignVCenter,

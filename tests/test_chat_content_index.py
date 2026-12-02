@@ -197,6 +197,7 @@ def test_ocr_disabled_is_pending_not_an_empty_document(db, tmp_path):
     assert content_status(ChatStore(db).attachments()[0], include_embeddings=False) == "OCR 待完成"
     class FakeOCR:
         enabled = True
+        cache_dir = tmp_path / "cache"
         readiness_status = "ready"
         load_error = None
         def ocr_image(self, *args, **kwargs):
